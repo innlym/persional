@@ -14,6 +14,8 @@ scripts/               整体发布入口
 
 ## AWS 架构
 
+详细设计见 [Dev 环境架构](docs/dev-architecture.md)。
+
 ```text
 Browser
   -> Lambda Function URL
@@ -67,3 +69,14 @@ npm --prefix front run lint
 发布脚本会依次创建或更新 ECR、构建并推送后端镜像、生成前端 Lambda ZIP 目录，最后
 部署 Lambda、internal ALB、ECS Fargate 和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
 动态认证 PostgreSQL，不需要数据库密码 Secret。
+
+dev 环境可以完整停机并按需恢复：
+
+```bash
+./scripts/stop-dev.sh
+./scripts/start-dev.sh
+```
+
+停机脚本删除 dev 应用栈和 NAT Gateway、释放 NAT 的 Elastic IP，并临时停止 RDS；共享 ECR、
+数据库存储和 VPC 会保留。恢复脚本重建 NAT、恢复私有子网路由、启动数据库，然后调用
+`scripts/deploy.sh` 重新部署应用。RDS 最多连续停止七天，之后 AWS 会自动启动。

@@ -77,7 +77,10 @@ set +a
 | `ENVIRONMENT` | `dev` 或 `prod` |
 | `VPC_ID` | Lambda、ALB、ECS 使用的 VPC |
 | `PRIVATE_SUBNET_IDS` | 至少两个逗号分隔的私有子网 ID |
+| `NAT_PUBLIC_SUBNET_ID` | 可选；恢复 dev 时创建 NAT Gateway 的公有子网 |
+| `PRIVATE_ROUTE_TABLE_IDS` | 可选；恢复 dev 时更新的私有路由表 ID，多个值用逗号分隔 |
 | `DATABASE_ENDPOINT` | RDS/Aurora 原生 writer Endpoint |
+| `DATABASE_INSTANCE_ID` / `DATABASE_CLUSTER_ID` | 可选；数据库标识，未设置时根据 Endpoint 自动查找 |
 | `DATABASE_PORT` | PostgreSQL 端口，默认 `5432` |
 | `DATABASE_NAME` | 数据库名 |
 | `DATABASE_USER` | 已授予 `rds_iam` 的 PostgreSQL 角色 |
@@ -87,6 +90,21 @@ set +a
 
 发布脚本给镜像使用当前 Git commit 的短 SHA 标签，并把带标签的不可变 URI传给任务定义。
 正式生产环境建议把 `BACKEND_DESIRED_COUNT` 设置为至少 2。
+
+## 停止和恢复 dev
+
+```bash
+./scripts/stop-dev.sh
+./scripts/start-dev.sh
+```
+
+`stop-dev.sh` 会在 `infra/parameters/dev-stop.state.env` 保存 NAT 公有子网、私有路由表和数据库
+标识，然后删除 dev 应用栈、删除保留的 dev ECS 日志组、暂停数据库、删除 NAT Gateway 并释放
+Elastic IP。状态文件已被 Git 忽略。
+
+`start-dev.sh` 使用状态文件或 `dev.env` 中显式配置的 `NAT_PUBLIC_SUBNET_ID` 和
+`PRIVATE_ROUTE_TABLE_IDS` 重建公网出口，等待数据库可用，然后调用现有发布脚本。共享 ECR、
+VPC 和数据库数据不会被停机脚本删除。
 
 ## 安全边界
 
