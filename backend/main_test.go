@@ -1,0 +1,256 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type memoryStore struct {
+	mu    sync.Mutex
+	users []userProfile
+}
+
+func (s *memoryStore) save(_ context.Context, request saveUserRequest) (userProfile, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	for i := range s.users {
+		if strings.EqualFold(s.users[i].GitHubUsername, request.GitHubUsername) {
+			createdAt := s.users[i].CreatedAt
+			s.users[i] = profileFromRequest(s.users[i].ID, request, createdAt, now)
+			return s.users[i], false, nil
+		}
+	}
+
+	id, err := newID()
+	if err != nil {
+		return userProfile{}, false, err
+	}
+	user := profileFromRequest(id, request, now, now)
+	s.users = append(s.users, user)
+	return user, true, nil
+}
+
+func (s *memoryStore) list(_ context.Context) ([]userProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	users := make([]userProfile, len(s.users))
+	copy(users, s.users)
+	return users, nil
+}
+
+func (s *memoryStore) update(_ context.Context, id string, request saveUserRequest) (userProfile, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			s.users[i] = profileFromRequest(id, request, s.users[i].CreatedAt, time.Now().UTC())
+			return s.users[i], true, nil
+		}
+	}
+	return userProfile{}, false, nil
+}
+
+func (s *memoryStore) delete(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			s.users = append(s.users[:i], s.users[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *memoryStore) ping(context.Context) error {
+	return nil
+}
+
+func profileFromRequest(id string, request saveUserRequest, createdAt, updatedAt time.Time) userProfile {
+	return userProfile{
+		ID:             id,
+		GitHubUsername: request.GitHubUsername,
+		Name:           request.Name,
+		Bio:            request.Bio,
+		AvatarURL:      request.AvatarURL,
+		ProfileURL:     request.ProfileURL,
+		Company:        request.Company,
+		Location:       request.Location,
+		Blog:           request.Blog,
+		Email:          request.Email,
+		CreatedAt:      createdAt,
+		UpdatedAt:      updatedAt,
+	}
+}
+
+func newTestAPI(t *testing.T) http.Handler {
+	t.Helper()
+	store := &memoryStore{users: make([]userProfile, 0)}
+	return (&api{store: store, allowedOrigin: "*"}).routes()
+}
+
+func TestSaveAndListUsers(t *testing.T) {
+	handler := newTestAPI(t)
+	body := []byte(`{
+		"github_username":"octocat",
+		"name":"The Octocat",
+		"bio":"GitHub mascot",
+		"avatar_url":"https://github.com/images/error/octocat_happy.gif",
+		"profile_url":"https://github.com/octocat",
+		"company":"GitHub",
+		"location":"San Francisco",
+		"blog":"https://github.blog",
+		"email":"octocat@github.com"
+	}`)
+
+	saveResponse := httptest.NewRecorder()
+	handler.ServeHTTP(saveResponse, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewReader(body)))
+	if saveResponse.Code != http.StatusCreated {
+		t.Fatalf("POST status = %d, want %d; body = %s", saveResponse.Code, http.StatusCreated, saveResponse.Body.String())
+	}
+
+	var saved userProfile
+	if err := json.NewDecoder(saveResponse.Body).Decode(&saved); err != nil {
+		t.Fatalf("decode saved user: %v", err)
+	}
+	if saved.ID == "" || saved.GitHubUsername != "octocat" || saved.Bio != "GitHub mascot" {
+		t.Fatalf("unexpected saved user: %+v", saved)
+	}
+
+	listResponse := httptest.NewRecorder()
+	handler.ServeHTTP(listResponse, httptest.NewRequest(http.MethodGet, "/api/users", nil))
+	if listResponse.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want %d", listResponse.Code, http.StatusOK)
+	}
+
+	var result struct {
+		Users []userProfile `json:"users"`
+	}
+	if err := json.NewDecoder(listResponse.Body).Decode(&result); err != nil {
+		t.Fatalf("decode users: %v", err)
+	}
+	if len(result.Users) != 1 || result.Users[0] != saved {
+		t.Fatalf("users = %+v, want saved user %+v", result.Users, saved)
+	}
+}
+
+func TestSaveUpdatesExistingGitHubUser(t *testing.T) {
+	handler := newTestAPI(t)
+
+	firstResponse := httptest.NewRecorder()
+	handler.ServeHTTP(firstResponse, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewBufferString(`{"github_username":"octocat","bio":"old"}`)))
+	if firstResponse.Code != http.StatusCreated {
+		t.Fatalf("first POST status = %d", firstResponse.Code)
+	}
+
+	secondResponse := httptest.NewRecorder()
+	handler.ServeHTTP(secondResponse, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewBufferString(`{"github_username":"Octocat","bio":"new"}`)))
+	if secondResponse.Code != http.StatusOK {
+		t.Fatalf("second POST status = %d, want %d", secondResponse.Code, http.StatusOK)
+	}
+
+	listResponse := httptest.NewRecorder()
+	handler.ServeHTTP(listResponse, httptest.NewRequest(http.MethodGet, "/api/users", nil))
+	var result struct {
+		Users []userProfile `json:"users"`
+	}
+	if err := json.NewDecoder(listResponse.Body).Decode(&result); err != nil {
+		t.Fatalf("decode users: %v", err)
+	}
+	if len(result.Users) != 1 || result.Users[0].Bio != "new" {
+		t.Fatalf("users = %+v, want one updated user", result.Users)
+	}
+}
+
+func TestSaveRejectsInvalidUser(t *testing.T) {
+	handler := newTestAPI(t)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewBufferString(`{"github_username":"-invalid-"}`)))
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
+func TestCORSPreflight(t *testing.T) {
+	handler := newTestAPI(t)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodOptions, "/api/users", nil))
+
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
+	}
+	if origin := response.Header().Get("Access-Control-Allow-Origin"); origin != "*" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", origin, "*")
+	}
+}
+
+func TestUpdateAndDeleteUser(t *testing.T) {
+	handler := newTestAPI(t)
+	created := httptest.NewRecorder()
+	handler.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewBufferString(`{"github_username":"octocat","name":"Old"}`)))
+	var user userProfile
+	if err := json.NewDecoder(created.Body).Decode(&user); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := httptest.NewRecorder()
+	handler.ServeHTTP(updated, httptest.NewRequest(http.MethodPut, "/api/users/"+user.ID, bytes.NewBufferString(`{"github_username":"octocat","name":"New"}`)))
+	if updated.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d; body = %s", updated.Code, updated.Body.String())
+	}
+	var updatedUser userProfile
+	_ = json.NewDecoder(updated.Body).Decode(&updatedUser)
+	if updatedUser.Name != "New" {
+		t.Fatalf("updated name = %q", updatedUser.Name)
+	}
+
+	deleted := httptest.NewRecorder()
+	handler.ServeHTTP(deleted, httptest.NewRequest(http.MethodDelete, "/api/users/"+user.ID, nil))
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d", deleted.Code)
+	}
+
+	missing := httptest.NewRecorder()
+	handler.ServeHTTP(missing, httptest.NewRequest(http.MethodDelete, "/api/users/"+user.ID, nil))
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("second DELETE status = %d", missing.Code)
+	}
+}
+
+func TestDatabaseConfigFromEnvUsesDatabaseURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://local/example")
+	t.Setenv("DB_HOST", "ignored.rds.amazonaws.com")
+
+	config := databaseConfigFromEnv()
+	if config.URL != "postgres://local/example" || config.Host != "" {
+		t.Fatalf("config = %+v, want explicit DATABASE_URL", config)
+	}
+}
+
+func TestDatabaseConfigFromEnvUsesRDSIAM(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DB_HOST", "example.cluster-abc.ap-southeast-1.rds.amazonaws.com")
+	t.Setenv("DB_PORT", "5432")
+	t.Setenv("DB_NAME", "personal_page")
+	t.Setenv("DB_USER", "personal_page_app")
+	t.Setenv("AWS_REGION", "ap-southeast-1")
+	t.Setenv("DB_SSL_ROOT_CERT", "/tmp/rds-ca.pem")
+
+	config := databaseConfigFromEnv()
+	if config.URL != "" || config.Host != "example.cluster-abc.ap-southeast-1.rds.amazonaws.com" ||
+		config.Port != "5432" || config.Name != "personal_page" || config.User != "personal_page_app" ||
+		config.Region != "ap-southeast-1" || config.SSLRootCert != "/tmp/rds-ca.pem" {
+		t.Fatalf("unexpected IAM database config: %+v", config)
+	}
+}

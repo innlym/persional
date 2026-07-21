@@ -1,0 +1,109 @@
+# AWS 发布配置
+
+## 资源边界
+
+- `ecr.yaml`：跨环境共用的后端 ECR Repository。仓库使用 `Retain` 策略，删除栈不会删除镜像。
+- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、Cloud Map、IAM、日志组和安全组。
+- `samconfig.toml`：SAM 默认区域及交互式部署默认值；自动发布脚本会显式传入关键参数。
+
+模板有意不创建 VPC、NAT Gateway 或 PostgreSQL。它们通常具有独立生命周期，
+并且删除或重建的风险高于应用计算资源。
+
+## 前置条件
+
+- AWS CLI、AWS SAM CLI、Docker、Node.js 24 和 npm。
+- 已有一个 VPC，以及至少两个位于不同可用区的私有子网。
+- 私有子网能够访问 GitHub、ECR、S3 和 CloudWatch Logs；可以使用 NAT，
+  也可以按服务配置 VPC Endpoint。由于前端会调用 GitHub API，仅有 AWS VPC Endpoint 不足以
+  支持全部功能。
+- RDS/Aurora PostgreSQL 已启用 IAM 数据库认证，并与 ECS 所在 VPC 网络互通。
+- 已创建专用 PostgreSQL 登录角色并执行 `GRANT rds_iam`。模板会让数据库安全组只允许
+  ECS 后端安全组访问 PostgreSQL 端口。
+
+## 准备 IAM 数据库用户
+
+先取得集群发布参数，并确认 `IAMDatabaseAuthenticationEnabled` 为 `true`：
+
+```bash
+aws rds describe-db-clusters \
+  --db-cluster-identifier <cluster-name> \
+  --region ap-southeast-1 \
+  --query 'DBClusters[0].{Endpoint:Endpoint,Port:Port,Database:DatabaseName,MasterUser:MasterUsername,ResourceId:DbClusterResourceId,IAMEnabled:IAMDatabaseAuthenticationEnabled,SecurityGroups:VpcSecurityGroups[].VpcSecurityGroupId}'
+```
+
+把 `Endpoint`、`Port`、`Database`、`ResourceId` 和一个实际附加到数据库的安全组 ID 分别写入
+发布参数。对于非集群 RDS 实例，使用 `describe-db-instances` 返回的 `DbiResourceId`。
+
+应用用户名必须和 IAM policy 资源末尾的名称完全一致，包括大小写。以管理员身份连接数据库后执行：
+
+```sql
+CREATE ROLE personal_page_app LOGIN;
+GRANT rds_iam TO personal_page_app;
+GRANT CONNECT ON DATABASE personal_page TO personal_page_app;
+GRANT USAGE, CREATE ON SCHEMA public TO personal_page_app;
+```
+
+不要给该角色设置或保存长期密码。应用启动时会通过 ECS Task Role 签发 Token；模板将权限限定为：
+
+```text
+arn:aws:rds-db:<region>:<account>:dbuser:<database-resource-id>/personal_page_app
+```
+
+必须使用 AWS 提供的真实 RDS Endpoint，不能使用自定义 Route 53 域名。容器使用 RDS Global
+CA Bundle 和 `sslmode=verify-full` 验证数据库身份。
+
+## 配置并发布
+
+复制参数示例到一个不会提交的文件：
+
+```bash
+cp infra/parameters/dev.env.example infra/parameters/dev.env
+```
+
+填写实际值后加载并发布：
+
+```bash
+set -a
+source infra/parameters/dev.env
+set +a
+./scripts/deploy.sh
+```
+
+主要参数：
+
+| 参数 | 含义 |
+|---|---|
+| `AWS_REGION` | AWS 区域，默认 `ap-southeast-1` |
+| `ENVIRONMENT` | `dev` 或 `prod` |
+| `VPC_ID` | Lambda、ALB、ECS 使用的 VPC |
+| `PRIVATE_SUBNET_IDS` | 至少两个逗号分隔的私有子网 ID |
+| `DATABASE_ENDPOINT` | RDS/Aurora 原生 writer Endpoint |
+| `DATABASE_PORT` | PostgreSQL 端口，默认 `5432` |
+| `DATABASE_NAME` | 数据库名 |
+| `DATABASE_USER` | 已授予 `rds_iam` 的 PostgreSQL 角色 |
+| `DATABASE_RESOURCE_ID` | Aurora `DbClusterResourceId` 或 RDS `DbiResourceId` |
+| `DATABASE_SECURITY_GROUP_ID` | 数据库当前使用的安全组 ID |
+| `BACKEND_DESIRED_COUNT` | Fargate Task 数量，默认 1 |
+
+发布脚本给镜像使用当前 Git commit 的短 SHA 标签，并把带标签的不可变 URI传给任务定义。
+正式生产环境建议把 `BACKEND_DESIRED_COUNT` 设置为至少 2。
+
+## 安全边界
+
+- Lambda Function URL 是唯一的公共入口。
+- ALB 是 internal，只接受 Lambda 安全组到 80 端口的请求。
+- ECS Task 只接受 ALB 安全组到 8080 端口的请求。
+- 数据库安全组只接受 ECS 后端安全组到 PostgreSQL 端口的请求。
+- Cloud Map 创建私有 Route 53 名称，但当前 ECS 安全组不会自动允许其他客户端直连。
+  若未来启用服务间调用，应为调用方单独增加最小范围的安全组规则。
+- ECS Task Role 只能以指定数据库用户对指定数据库资源执行 `rds-db:connect`；连接池为每个
+  新连接动态生成短期 Token，不保存数据库密码。
+
+## 手工验证模板
+
+```bash
+sam validate --lint --template-file infra/template.yaml
+sam validate --lint --template-file infra/ecr.yaml
+```
+
+`sam validate --lint` 会在本地检查主 SAM 模板和 ECR CloudFormation 模板。

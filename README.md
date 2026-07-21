@@ -1,0 +1,69 @@
+# Personal Page
+
+本仓库同时包含 Next.js 前端、Go 后端和 AWS 发布配置。
+
+## 目录
+
+```text
+front/                 Next.js 应用和 Lambda 打包逻辑
+backend/               Go API、数据库迁移和 Fargate 镜像
+infra/                 AWS SAM/CloudFormation 基础设施
+infra/parameters/      各环境参数示例
+scripts/               整体发布入口
+```
+
+## AWS 架构
+
+```text
+Browser
+  -> Lambda Function URL
+  -> Next.js Lambda (VPC)
+  -> internal ALB
+  -> ECS Service on Fargate
+  -> PostgreSQL
+```
+
+ECS Service 还会注册为 Cloud Map 私有名称：
+`api.<environment>.personal-page.internal`。前端固定通过 ALB 访问后端；Cloud Map
+用于未来获得网络权限的 VPC 内部服务，不与 ALB 混用。
+
+基础设施复用已有 VPC、私有子网和启用了 IAM 数据库认证的 PostgreSQL。模板不会创建 NAT Gateway 或数据库，
+以免意外产生高成本资源。Lambda 需要访问 GitHub，Fargate 需要拉取 ECR 镜像，因此传入的
+私有子网必须具有 NAT 出站能力，或者配置了所需的 VPC Endpoint；ALB 要求至少两个不同
+可用区的子网。
+
+## 本地开发
+
+前端：
+
+```bash
+npm --prefix front ci
+npm --prefix front run dev
+```
+
+后端和本地 PostgreSQL：
+
+```bash
+cd backend
+docker compose up -d postgres
+go run .
+```
+
+运行检查（安装了 `make` 时也可以执行 `make test`）：
+
+```bash
+npm --prefix front run lint
+(cd backend && go test ./...)
+```
+
+## 发布
+
+完整前置条件和参数说明见 [infra/README.md](infra/README.md)。配置环境变量后执行：
+
+```bash
+./scripts/deploy.sh
+```
+
+发布脚本会依次创建或更新 ECR、构建并推送后端镜像、生成前端 Lambda ZIP 目录，最后
+部署 Lambda、internal ALB、ECS Fargate 和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
+动态认证 PostgreSQL，不需要数据库密码 Secret。

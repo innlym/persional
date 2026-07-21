@@ -1,0 +1,6 @@
+.env
+.git
+coverage.out
+README.md
+compose.yaml
+
