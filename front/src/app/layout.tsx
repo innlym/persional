@@ -4,7 +4,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "GitHub Insight · 账户查询",
-  description: "通过 GitHub Token 查询并管理账户信息",
+  description: "通过用户名查询并管理 GitHub 账户信息",
 };
 
 export default function RootLayout({

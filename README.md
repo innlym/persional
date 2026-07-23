@@ -48,6 +48,8 @@ npm --prefix front run dev
 ```bash
 cd backend
 docker compose up -d postgres
+cp .env.example .env
+# 编辑 .env，填写仅供本地开发使用的 GITHUB_ACCESS_TOKEN
 go run .
 ```
 
@@ -68,7 +70,7 @@ npm --prefix front run lint
 
 发布脚本会依次创建或更新 ECR、构建并推送后端镜像、生成前端 Lambda ZIP 目录，最后
 部署 Lambda、internal ALB、ECS Fargate 和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
-动态认证 PostgreSQL，不需要数据库密码 Secret。
+动态认证 PostgreSQL，并在运行时读取 SSM SecureString 中的 GitHub Token；Lambda 不接触该 Token。
 
 dev 环境可以完整停机并按需恢复：
 

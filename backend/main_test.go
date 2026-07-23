@@ -4,17 +4,40 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 )
 
 type memoryStore struct {
 	mu    sync.Mutex
 	users []userProfile
+}
+
+type githubLookupFunc func(context.Context, string) (githubUser, error)
+
+func (f githubLookupFunc) lookup(ctx context.Context, username string) (githubUser, error) {
+	return f(ctx, username)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+type ssmGetParameterFunc func(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+
+func (f ssmGetParameterFunc) GetParameter(ctx context.Context, input *ssm.GetParameterInput, options ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return f(ctx, input, options...)
 }
 
 func (s *memoryStore) save(_ context.Context, request saveUserRequest) (userProfile, bool, error) {
@@ -97,6 +120,136 @@ func newTestAPI(t *testing.T) http.Handler {
 	t.Helper()
 	store := &memoryStore{users: make([]userProfile, 0)}
 	return (&api{store: store, allowedOrigin: "*"}).routes()
+}
+
+func TestLookupGitHubUserAndSave(t *testing.T) {
+	var authorization string
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		authorization = r.Header.Get("Authorization")
+		if r.URL.Path != "/users/octocat" {
+			t.Fatalf("GitHub path = %q, want %q", r.URL.Path, "/users/octocat")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+			"login":"octocat",
+			"name":"The Octocat",
+			"bio":"GitHub mascot",
+			"avatar_url":"https://github.com/images/error/octocat_happy.gif",
+			"html_url":"https://github.com/octocat",
+			"company":"GitHub",
+			"location":"San Francisco",
+			"blog":"https://github.blog",
+			"email":null,
+			"public_repos":8,
+			"followers":100,
+			"following":5
+		}`)),
+		}, nil
+	})
+
+	client := newGitHubHTTPClient(staticTokenProvider("test-token"))
+	client.httpClient.Transport = transport
+	client.usersEndpoint = "https://api.github.test/users"
+	store := &memoryStore{users: make([]userProfile, 0)}
+	handler := (&api{store: store, github: client, allowedOrigin: "*"}).routes()
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/github/profile", bytes.NewBufferString(`{"username":"octocat"}`)))
+	if response.Code != http.StatusCreated {
+		t.Fatalf("POST status = %d, want %d; body = %s", response.Code, http.StatusCreated, response.Body.String())
+	}
+	if authorization != "Bearer test-token" {
+		t.Fatalf("Authorization = %q, want Bearer token", authorization)
+	}
+
+	var result struct {
+		GitHub githubUser  `json:"github"`
+		Saved  userProfile `json:"saved"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatalf("decode lookup response: %v", err)
+	}
+	if result.GitHub.Login != "octocat" || result.GitHub.PublicRepos != 8 {
+		t.Fatalf("unexpected GitHub user: %+v", result.GitHub)
+	}
+	if result.Saved.GitHubUsername != "octocat" || result.Saved.Name != "The Octocat" {
+		t.Fatalf("unexpected saved user: %+v", result.Saved)
+	}
+}
+
+func TestLookupGitHubUserMapsNotFound(t *testing.T) {
+	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
+		return githubUser{}, &githubAPIError{StatusCode: http.StatusNotFound}
+	})
+	handler := (&api{
+		store:         &memoryStore{users: make([]userProfile, 0)},
+		github:        lookup,
+		allowedOrigin: "*",
+	}).routes()
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/github/profile", bytes.NewBufferString(`{"username":"missing-user"}`)))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("POST status = %d, want %d; body = %s", response.Code, http.StatusNotFound, response.Body.String())
+	}
+}
+
+func TestLookupGitHubUserRejectsInvalidUsername(t *testing.T) {
+	called := false
+	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
+		called = true
+		return githubUser{}, nil
+	})
+	handler := (&api{
+		store:         &memoryStore{users: make([]userProfile, 0)},
+		github:        lookup,
+		allowedOrigin: "*",
+	}).routes()
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/github/profile", bytes.NewBufferString(`{"username":"-invalid-"}`)))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("POST status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	if called {
+		t.Fatal("GitHub lookup was called for an invalid username")
+	}
+}
+
+func TestSSMTokenProviderDecryptsAndCaches(t *testing.T) {
+	calls := 0
+	client := ssmGetParameterFunc(func(_ context.Context, input *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+		calls++
+		if aws.ToString(input.Name) != "/personal-page/dev/github-access-token" {
+			t.Fatalf("parameter name = %q", aws.ToString(input.Name))
+		}
+		if !aws.ToBool(input.WithDecryption) {
+			t.Fatal("WithDecryption is false")
+		}
+		return &ssm.GetParameterOutput{
+			Parameter: &types.Parameter{Value: aws.String("  test-token  ")},
+		}, nil
+	})
+	provider := &ssmTokenProvider{
+		client:        client,
+		parameterName: "/personal-page/dev/github-access-token",
+		cacheTTL:      time.Minute,
+	}
+
+	for range 2 {
+		token, err := provider.token(context.Background())
+		if err != nil {
+			t.Fatalf("read token: %v", err)
+		}
+		if token != "test-token" {
+			t.Fatalf("token = %q, want trimmed token", token)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("GetParameter calls = %d, want 1", calls)
+	}
 }
 
 func TestSaveAndListUsers(t *testing.T) {

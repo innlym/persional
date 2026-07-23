@@ -25,6 +25,8 @@ docker compose up -d postgres
 
 ```bash
 go mod download
+cp .env.example .env
+# 编辑 .env，填写 GITHUB_ACCESS_TOKEN
 go run .
 ```
 
@@ -38,8 +40,10 @@ go run .
 - `AWS_REGION`：RDS 所在区域，用于签发 IAM 数据库认证 Token。
 - `DB_SSL_ROOT_CERT`：RDS CA Bundle 路径，镜像内默认为 `/etc/ssl/certs/aws-rds-global-bundle.pem`。
 - `CORS_ALLOWED_ORIGIN`：允许跨域访问的来源，默认为 `*`。
+- `GITHUB_ACCESS_TOKEN`：仅供本地开发使用的 GitHub Token；设置后优先于 SSM。
+- `GITHUB_TOKEN_PARAMETER_NAME`：AWS 环境中的 SSM SecureString 参数名称。
 
-可复制 `.env.example` 作为配置参考。程序不会自动加载 `.env`，需要在启动前导出变量，例如：
+程序启动时会自动加载未提交的 `.env`。也可以在启动前手工导出变量，例如：
 
 ```bash
 export DATABASE_URL='postgres://personal_page:personal_page@localhost:5432/personal_page?sslmode=disable'
@@ -53,6 +57,18 @@ docker compose down
 ```
 
 数据库数据存放在 Docker 命名卷 `personal_page_postgres_data` 中，执行普通的 `docker compose down` 后仍会保留。
+
+## 查询并保存 GitHub 用户
+
+`POST /api/github/profile`
+
+```bash
+curl -X POST http://localhost:8080/api/github/profile \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"octocat"}'
+```
+
+后端会读取 Token、调用 GitHub 用户 API，并将公开资料写入 PostgreSQL。首次保存返回 HTTP `201`，更新已有用户返回 HTTP `200`；响应包含 `github` 和 `saved` 两部分。
 
 ## 保存或更新 GitHub 用户
 
@@ -130,5 +146,5 @@ docker build --platform linux/amd64 -t personal-page-backend:local backend
 ```
 
 ECR、ECS/Fargate、internal ALB 和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
-密码：pgx 在每次创建新连接前，使用 ECS Task Role 动态签发 RDS IAM Token。完整发布方式见
-`infra/README.md`。
+密码：pgx 在每次创建新连接前，使用 ECS Task Role 动态签发 RDS IAM Token。GitHub Token 则由
+后端通过 ECS Task Role 从 SSM SecureString 读取并缓存五分钟。完整发布方式见 `infra/README.md`。

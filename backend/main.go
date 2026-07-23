@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -60,6 +61,7 @@ type userStore interface {
 
 type api struct {
 	store         userStore
+	github        githubLookup
 	allowedOrigin string
 }
 
@@ -67,6 +69,7 @@ func (a *api) routes() *gin.Engine {
 	router := gin.New()
 	router.Use(a.middleware(), gin.Recovery())
 	router.GET("/health", a.health)
+	router.POST("/api/github/profile", a.lookupGitHubUser)
 
 	users := router.Group("/api/users")
 	users.GET("", a.listUsers)
@@ -75,6 +78,79 @@ func (a *api) routes() *gin.Engine {
 	users.DELETE("/:id", a.deleteUser)
 
 	return router
+}
+
+func (a *api) lookupGitHubUser(c *gin.Context) {
+	var request struct {
+		Username string `json:"username"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBody)
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		writeError(c, http.StatusBadRequest, "请求体必须是有效的 JSON："+decodeErrorMessage(err))
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeError(c, http.StatusBadRequest, "请求体只能包含一个 JSON 对象")
+		return
+	}
+
+	username := strings.TrimSpace(request.Username)
+	if !githubUsernamePattern.MatchString(username) {
+		writeError(c, http.StatusBadRequest, "请输入有效的 GitHub 用户名")
+		return
+	}
+	if a.github == nil {
+		slog.Error("GitHub 查询服务未配置")
+		writeError(c, http.StatusInternalServerError, "GitHub 查询服务未配置")
+		return
+	}
+
+	github, err := a.github.lookup(c.Request.Context(), username)
+	if err != nil {
+		var apiError *githubAPIError
+		if errors.As(err, &apiError) {
+			switch apiError.StatusCode {
+			case http.StatusNotFound:
+				writeError(c, http.StatusNotFound, "未找到该 GitHub 用户")
+			case http.StatusUnauthorized:
+				slog.Error("GitHub Access Token 无效或已过期")
+				writeError(c, http.StatusBadGateway, "服务端 GitHub Access Token 无效或已过期")
+			case http.StatusForbidden:
+				writeError(c, http.StatusForbidden, "GitHub API 请求受限，请稍后重试")
+			default:
+				slog.Error("GitHub API 查询失败", "status", apiError.StatusCode)
+				writeError(c, http.StatusBadGateway, fmt.Sprintf("GitHub 查询失败（%d）", apiError.StatusCode))
+			}
+			return
+		}
+
+		slog.Error("GitHub 查询失败", "error", err)
+		writeError(c, http.StatusBadGateway, "GitHub 服务暂时不可用，请稍后重试")
+		return
+	}
+
+	saveRequest := github.saveRequest()
+	saveRequest.trimFields()
+	if message := saveRequest.validate(); message != "" {
+		slog.Error("GitHub 返回了无效的用户资料", "validation_error", message)
+		writeError(c, http.StatusBadGateway, "GitHub 返回了无效的账户信息")
+		return
+	}
+
+	saved, created, err := a.store.save(c.Request.Context(), saveRequest)
+	if err != nil {
+		slog.Error("保存 GitHub 用户失败", "error", err)
+		writeError(c, http.StatusInternalServerError, "保存用户失败")
+		return
+	}
+
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	c.JSON(status, gin.H{"github": github, "saved": saved})
 }
 
 func (a *api) updateUser(c *gin.Context) {
@@ -290,9 +366,15 @@ func main() {
 	}
 	defer store.close()
 
+	tokenProvider, err := newGitHubTokenProvider(startupContext)
+	if err != nil {
+		slog.Error("初始化 GitHub Token 读取失败", "error", err)
+		os.Exit(1)
+	}
+
 	server := &http.Server{
 		Addr:              address,
-		Handler:           (&api{store: store, allowedOrigin: allowedOrigin}).routes(),
+		Handler:           (&api{store: store, github: newGitHubHTTPClient(tokenProvider), allowedOrigin: allowedOrigin}).routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

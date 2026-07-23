@@ -18,7 +18,7 @@ npm run dev
 export BACKEND_API_BASE_URL='https://api.example.com'
 ```
 
-GitHub Token 会由浏览器发送到同源 BFF，并由 BFF 调用 GitHub API；Token 不会写入数据库，也不会暴露 Go API 地址或依赖浏览器跨域请求。
+浏览器只提交 GitHub 用户名，BFF 将请求转发到 Go API。GitHub 查询、Token 读取和数据保存都由 Go 后端完成；前端 Lambda 不持有 Token，也不会暴露 Go API 地址。
 
 ## 验证生产构建
 

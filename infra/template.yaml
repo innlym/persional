@@ -58,7 +58,6 @@ Parameters:
       - "512"
       - "1024"
       - "2048"
-
 Resources:
   FrontSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -259,6 +258,14 @@ Resources:
                 Action:
                   - rds-db:connect
                 Resource: !Sub arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${DatabaseResourceId}/${DatabaseUser}
+        - PolicyName: ReadGitHubTokenFromSSM
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/${Environment}/github-access-token
 
   BackendTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -298,6 +305,8 @@ Resources:
               Value: !Ref DatabaseUser
             - Name: AWS_REGION
               Value: !Ref AWS::Region
+            - Name: GITHUB_TOKEN_PARAMETER_NAME
+              Value: !Sub /${ProjectName}/${Environment}/github-access-token
             - Name: DB_SSL_ROOT_CERT
               Value: /etc/ssl/certs/aws-rds-global-bundle.pem
           LogConfiguration:

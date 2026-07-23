@@ -37,12 +37,11 @@ button { cursor: pointer; }
 .card-heading p, .edit-title p { margin: 0; color: #8791a2; font-size: 13px; }
 .lookup-card form { margin-top: 28px; }
 label { display: block; color: #3c485d; font-size: 12px; font-weight: 650; }
-.token-input { height: 52px; margin-top: 9px; display: flex; align-items: center; gap: 11px; padding: 0 14px; border: 1px solid #dfe5ed; border-radius: 10px; color: #99a3b3; transition: .2s; }
-.token-input:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(40,100,232,.1); }
-.token-input.invalid { border-color: #e25562; }
-.token-input input { min-width: 0; flex: 1; height: 100%; border: 0; outline: 0; color: #29374f; background: transparent; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.token-input input::placeholder { color: #adb5c2; }
-.token-input button { padding: 5px; border: 0; background: transparent; color: #919bad; }
+.lookup-input { height: 52px; margin-top: 9px; display: flex; align-items: center; gap: 11px; padding: 0 14px; border: 1px solid #dfe5ed; border-radius: 10px; color: #99a3b3; transition: .2s; }
+.lookup-input:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(40,100,232,.1); }
+.lookup-input.invalid { border-color: #e25562; }
+.lookup-input input { min-width: 0; flex: 1; height: 100%; border: 0; outline: 0; color: #29374f; background: transparent; font-size: 13px; }
+.lookup-input input::placeholder { color: #adb5c2; }
 .form-error { margin: 8px 0 0; display: flex; align-items: center; gap: 5px; color: #cf3e4e; font-size: 11px; }
 .hint { display: flex; justify-content: space-between; margin: 12px 1px 22px; color: #9aa3b1; font-size: 11px; }
 .hint a, .record-footer a { display: flex; align-items: center; gap: 3px; color: var(--blue); text-decoration: none; font-weight: 650; }

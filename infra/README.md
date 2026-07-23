@@ -14,7 +14,7 @@
 - AWS CLI、AWS SAM CLI、Docker、Node.js 24 和 npm。
 - 已有一个 VPC，以及至少两个位于不同可用区的私有子网。
 - 私有子网能够访问 GitHub、ECR、S3 和 CloudWatch Logs；可以使用 NAT，
-  也可以按服务配置 VPC Endpoint。由于前端会调用 GitHub API，仅有 AWS VPC Endpoint 不足以
+  也可以按服务配置 VPC Endpoint。由于 Go 后端会调用 GitHub API，仅有 AWS VPC Endpoint 不足以
   支持全部功能。
 - RDS/Aurora PostgreSQL 已启用 IAM 数据库认证，并与 ECS 所在 VPC 网络互通。
 - 已创建专用 PostgreSQL 登录角色并执行 `GRANT rds_iam`。模板会让数据库安全组只允许
@@ -53,6 +53,14 @@ arn:aws:rds-db:<region>:<account>:dbuser:<database-resource-id>/personal_page_ap
 CA Bundle 和 `sslmode=verify-full` 验证数据库身份。
 
 ## 配置并发布
+
+发布前，在与应用相同的 AWS Region 创建名为
+`/personal-page/dev/github-access-token`（生产环境使用 `/personal-page/prod/github-access-token`）
+的 Parameter Store 参数，类型选择 `SecureString`，值为 GitHub Personal Access Token。参数值不要写入本仓库；
+使用默认 `alias/aws/ssm` KMS Key 时无需额外的 KMS 权限。
+
+如果修改了 `PROJECT_NAME` 或 `ENVIRONMENT`，参数路径相应为
+`/<project-name>/<environment>/github-access-token`。
 
 复制参数示例到一个不会提交的文件：
 
@@ -109,8 +117,10 @@ VPC 和数据库数据不会被停机脚本删除。
 ## 安全边界
 
 - Lambda Function URL 是唯一的公共入口。
+- Lambda 不持有 GitHub Token，只把查询请求代理到 Go 后端。
 - ALB 是 internal，只接受 Lambda 安全组到 80 端口的请求。
 - ECS Task 只接受 ALB 安全组到 8080 端口的请求。
+- ECS Task Role 只能读取当前项目和环境对应的 GitHub Token SSM 参数；后端在进程内缓存五分钟。
 - 数据库安全组只接受 ECS 后端安全组到 PostgreSQL 端口的请求。
 - Cloud Map 创建私有 Route 53 名称，但当前 ECS 安全组不会自动允许其他客户端直连。
   若未来启用服务间调用，应为调用方单独增加最小范围的安全组规则。
