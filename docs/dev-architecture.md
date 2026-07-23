@@ -7,7 +7,8 @@
 
 浏览器只访问 Next.js Lambda 暴露的 Function URL。Next.js 同时承担页面服务和 BFF，
 通过 internal ALB 调用运行在 ECS Fargate 上的 Go API。Go API 使用 ECS Task Role 动态生成
-RDS IAM Token，并通过 TLS 连接 PostgreSQL。
+RDS IAM Token，并通过 TLS 连接 PostgreSQL。查询请求先持久化，再经 SNS 投递到 SQS；ECS
+消费者异步调用 GitHub，连续失败三次的消息进入死信队列。
 
 ```mermaid
 flowchart TB
@@ -18,6 +19,9 @@ flowchart TB
         FunctionURL["Lambda Function URL<br/>公共 HTTPS 入口"]
         ECR["Amazon ECR<br/>后端镜像"]
         Logs["CloudWatch Logs"]
+        SNS["SNS<br/>查询 Topic"]
+        SQS["SQS<br/>查询 Queue"]
+        DLQ["SQS DLQ"]
 
         subgraph VPC["Dev VPC"]
             NAT["NAT Gateway"]
@@ -49,6 +53,12 @@ flowchart TB
     LambdaB -->|"HTTP 80"| ALBB
     ALBA -->|"HTTP 8080"| ECSA
     ALBB -->|"HTTP 8080"| ECSB
+    ECSA -->|"发布任务"| SNS
+    ECSB -->|"发布任务"| SNS
+    SNS --> SQS
+    SQS -->|"长轮询消费"| ECSA
+    SQS -->|"长轮询消费"| ECSB
+    SQS -.->|"失败 3 次"| DLQ
     ECSA -->|"PostgreSQL + TLS + IAM Token"| RDS
     ECSB -->|"PostgreSQL + TLS + IAM Token"| RDS
     LambdaA --> NAT
@@ -162,6 +172,7 @@ VPC 内服务间发现预留。新增调用方时，还需要显式配置对应�
 | Lambda、Function URL | `infra/template.yaml` | dev 应用栈 |
 | internal ALB、Target Group | `infra/template.yaml` | dev 应用栈 |
 | ECS Cluster、Task Definition、Service | `infra/template.yaml` | dev 应用栈 |
+| SNS Topic、SQS Queue、SQS DLQ | `infra/template.yaml` | dev 应用栈 |
 | Cloud Map Namespace、Service | `infra/template.yaml` | dev 应用栈 |
 | 应用 IAM Role、Security Group | `infra/template.yaml` | dev 应用栈 |
 | ECS Log Group | `infra/template.yaml` | 正常删栈时保留；首次建栈回滚时删除 |

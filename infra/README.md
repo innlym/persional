@@ -3,7 +3,7 @@
 ## 资源边界
 
 - `ecr.yaml`：跨环境共用的后端 ECR Repository。仓库使用 `Retain` 策略，删除栈不会删除镜像。
-- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、Cloud Map、IAM、日志组和安全组。
+- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、SNS、SQS、死信队列、Cloud Map、IAM、日志组和安全组。
 - `samconfig.toml`：SAM 默认区域及交互式部署默认值；自动发布脚本会显式传入关键参数。
 
 模板有意不创建 VPC、NAT Gateway 或 PostgreSQL。它们通常具有独立生命周期，
@@ -13,7 +13,7 @@
 
 - AWS CLI、AWS SAM CLI、Docker、Node.js 24 和 npm。
 - 已有一个 VPC，以及至少两个位于不同可用区的私有子网。
-- 私有子网能够访问 GitHub、ECR、S3 和 CloudWatch Logs；可以使用 NAT，
+- 私有子网能够访问 GitHub、SNS、SQS、ECR、S3 和 CloudWatch Logs；可以使用 NAT，
   也可以按服务配置 VPC Endpoint。由于 Go 后端会调用 GitHub API，仅有 AWS VPC Endpoint 不足以
   支持全部功能。
 - RDS/Aurora PostgreSQL 已启用 IAM 数据库认证，并与 ECS 所在 VPC 网络互通。
@@ -121,6 +121,8 @@ VPC 和数据库数据不会被停机脚本删除。
 - ALB 是 internal，只接受 Lambda 安全组到 80 端口的请求。
 - ECS Task 只接受 ALB 安全组到 8080 端口的请求。
 - ECS Task Role 只能读取当前项目和环境对应的 GitHub Token SSM 参数；后端在进程内缓存五分钟。
+- ECS Task Role 只能向当前查询 Topic 发布，并从当前查询 Queue 消费；消息失败三次后由 SQS 转入保留 14 天的死信队列。
+- 为便于学习和观察异步状态，每次消费会等待 5 秒，并有 50% 概率产生模拟失败；模拟失败同样遵循三次重试和 DLQ 策略。
 - 数据库安全组只接受 ECS 后端安全组到 PostgreSQL 端口的请求。
 - Cloud Map 创建私有 Route 53 名称，但当前 ECS 安全组不会自动允许其他客户端直连。
   若未来启用服务间调用，应为调用方单独增加最小范围的安全组规则。

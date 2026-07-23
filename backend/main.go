@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -35,6 +34,8 @@ type userProfile struct {
 	Location       string    `json:"location"`
 	Blog           string    `json:"blog"`
 	Email          string    `json:"email"`
+	Status         string    `json:"status"`
+	ErrorMessage   string    `json:"error_message"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
@@ -53,6 +54,10 @@ type saveUserRequest struct {
 
 type userStore interface {
 	save(context.Context, saveUserRequest) (userProfile, bool, error)
+	createQuery(context.Context, string) (userProfile, error)
+	startQuery(context.Context, string) (bool, error)
+	completeQuery(context.Context, string, saveUserRequest) error
+	failQuery(context.Context, string, string, bool) error
 	list(context.Context) ([]userProfile, error)
 	update(context.Context, string, saveUserRequest) (userProfile, bool, error)
 	delete(context.Context, string) (bool, error)
@@ -61,7 +66,7 @@ type userStore interface {
 
 type api struct {
 	store         userStore
-	github        githubLookup
+	queries       queryPublisher
 	allowedOrigin string
 }
 
@@ -101,56 +106,27 @@ func (a *api) lookupGitHubUser(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "请输入有效的 GitHub 用户名")
 		return
 	}
-	if a.github == nil {
-		slog.Error("GitHub 查询服务未配置")
-		writeError(c, http.StatusInternalServerError, "GitHub 查询服务未配置")
+	if a.queries == nil {
+		slog.Error("异步查询队列未配置")
+		writeError(c, http.StatusInternalServerError, "异步查询服务未配置")
 		return
 	}
 
-	github, err := a.github.lookup(c.Request.Context(), username)
+	task, err := a.store.createQuery(c.Request.Context(), username)
 	if err != nil {
-		var apiError *githubAPIError
-		if errors.As(err, &apiError) {
-			switch apiError.StatusCode {
-			case http.StatusNotFound:
-				writeError(c, http.StatusNotFound, "未找到该 GitHub 用户")
-			case http.StatusUnauthorized:
-				slog.Error("GitHub Access Token 无效或已过期")
-				writeError(c, http.StatusBadGateway, "服务端 GitHub Access Token 无效或已过期")
-			case http.StatusForbidden:
-				writeError(c, http.StatusForbidden, "GitHub API 请求受限，请稍后重试")
-			default:
-				slog.Error("GitHub API 查询失败", "status", apiError.StatusCode)
-				writeError(c, http.StatusBadGateway, fmt.Sprintf("GitHub 查询失败（%d）", apiError.StatusCode))
-			}
-			return
+		slog.Error("创建 GitHub 查询任务失败", "error", err)
+		writeError(c, http.StatusInternalServerError, "创建查询任务失败")
+		return
+	}
+	if err := a.queries.publish(c.Request.Context(), queryMessage{TaskID: task.ID, Username: username}); err != nil {
+		slog.Error("发布 GitHub 查询任务失败", "task_id", task.ID, "error", err)
+		if markErr := a.store.failQuery(c.Request.Context(), task.ID, "任务发布失败", true); markErr != nil {
+			slog.Error("标记查询任务失败", "task_id", task.ID, "error", markErr)
 		}
-
-		slog.Error("GitHub 查询失败", "error", err)
-		writeError(c, http.StatusBadGateway, "GitHub 服务暂时不可用，请稍后重试")
+		writeError(c, http.StatusBadGateway, "查询任务提交失败，请稍后重试")
 		return
 	}
-
-	saveRequest := github.saveRequest()
-	saveRequest.trimFields()
-	if message := saveRequest.validate(); message != "" {
-		slog.Error("GitHub 返回了无效的用户资料", "validation_error", message)
-		writeError(c, http.StatusBadGateway, "GitHub 返回了无效的账户信息")
-		return
-	}
-
-	saved, created, err := a.store.save(c.Request.Context(), saveRequest)
-	if err != nil {
-		slog.Error("保存 GitHub 用户失败", "error", err)
-		writeError(c, http.StatusInternalServerError, "保存用户失败")
-		return
-	}
-
-	status := http.StatusOK
-	if created {
-		status = http.StatusCreated
-	}
-	c.JSON(status, gin.H{"github": github, "saved": saved})
+	c.JSON(http.StatusAccepted, gin.H{"message": "任务已提交", "task": task})
 }
 
 func (a *api) updateUser(c *gin.Context) {
@@ -372,9 +348,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	queries, worker, err := newQueryQueue(startupContext, store, newGitHubHTTPClient(tokenProvider))
+	if err != nil {
+		slog.Error("初始化异步查询队列失败", "error", err)
+		os.Exit(1)
+	}
+
+	workerContext, cancelWorker := context.WithCancel(context.Background())
+	defer cancelWorker()
+	go worker.run(workerContext)
+
 	server := &http.Server{
 		Addr:              address,
-		Handler:           (&api{store: store, github: newGitHubHTTPClient(tokenProvider), allowedOrigin: allowedOrigin}).routes(),
+		Handler:           (&api{store: store, queries: queries, allowedOrigin: allowedOrigin}).routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -386,6 +372,7 @@ func main() {
 
 	go func() {
 		<-shutdownSignal.Done()
+		cancelWorker()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownContext); err != nil {

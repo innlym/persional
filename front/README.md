@@ -18,7 +18,7 @@ npm run dev
 export BACKEND_API_BASE_URL='https://api.example.com'
 ```
 
-浏览器只提交 GitHub 用户名，BFF 将请求转发到 Go API。GitHub 查询、Token 读取和数据保存都由 Go 后端完成；前端 Lambda 不持有 Token，也不会暴露 Go API 地址。
+浏览器只提交 GitHub 用户名，BFF 将请求转发到 Go API 并立即显示“任务已提交”。GitHub 查询由后端通过 SNS/SQS 异步完成，记录页显示所有任务状态；前端 Lambda 不持有 Token，也不会暴露 Go API 地址。
 
 ## 验证生产构建
 

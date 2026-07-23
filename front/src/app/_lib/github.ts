@@ -9,6 +9,8 @@ export type UserProfile = {
   location: string;
   blog: string;
   email: string;
+  status: "pending" | "processing" | "succeeded" | "failed";
+  error_message: string;
   created_at: string;
   updated_at: string;
 };

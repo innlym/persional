@@ -77,8 +77,15 @@ footer { min-height: 58px; padding: 0 clamp(24px, 5vw, 76px); border-top: 1px so
 .avatar { flex: 0 0 auto; border-radius: 16px; object-fit: cover; background: #edf1f6; }
 .record-identity { min-width: 0; margin-left: 14px; }
 .record-identity h3 { margin: 0 0 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; }
-.record-identity a { color: var(--blue); text-decoration: none; font-size: 12px; }
-.record-actions { display: flex; gap: 7px; margin-left: auto; }
+.record-identity a, .record-identity > span { color: var(--blue); text-decoration: none; font-size: 12px; }
+.record-actions { display: flex; gap: 7px; margin-left: 10px; }
+.task-status { flex: 0 0 auto; margin-left: auto; padding: 5px 8px; border-radius: 999px; font-size: 10px; font-weight: 750; }
+.task-status.pending { color: #8a6415; background: #fff6d9; }
+.task-status.processing { color: #2862b1; background: #eaf2ff; }
+.task-status.succeeded { color: #27815a; background: #e8f7ef; }
+.task-status.failed { color: #bd3f4b; background: #fff0f1; }
+.task-message { min-height: 87px; margin-top: 18px; padding: 18px; display: flex; align-items: center; justify-content: center; color: #718097; background: #f7f9fc; border-radius: 10px; text-align: center; font-size: 12px; line-height: 1.6; }
+.task-message.failed { color: #b33b47; background: #fff5f5; }
 .record-actions button { width: 33px; height: 33px; display: grid; place-items: center; color: #718097; background: #f7f9fc; border: 1px solid #e8ecf2; border-radius: 8px; transition: .2s; }
 .record-actions button:hover { color: var(--blue); border-color: #bed0f4; background: var(--soft-blue); }
 .record-actions button.danger:hover { color: #d94757; border-color: #f1c6cb; background: #fff2f3; }

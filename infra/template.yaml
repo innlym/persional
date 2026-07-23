@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Personal page - Lambda frontend, internal ALB, and ECS Fargate backend
+Description: Personal page - Lambda frontend, ECS backend, and asynchronous GitHub query pipeline
 
 Parameters:
   ProjectName:
@@ -59,6 +59,55 @@ Parameters:
       - "1024"
       - "2048"
 Resources:
+  GitHubQueryTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${Environment}-github-queries
+
+  GitHubQueryDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-github-queries-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  GitHubQueryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-github-queries
+      ReceiveMessageWaitTimeSeconds: 20
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GitHubQueryDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  GitHubQuerySubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GitHubQueryTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GitHubQueryQueue.Arn
+      RawMessageDelivery: true
+
+  GitHubQueryQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GitHubQueryQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GitHubQueryQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref GitHubQueryTopic
+
   FrontSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -266,6 +315,21 @@ Resources:
                 Action:
                   - ssm:GetParameter
                 Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/${Environment}/github-access-token
+        - PolicyName: PublishAndConsumeGitHubQueries
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref GitHubQueryTopic
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt GitHubQueryQueue.Arn
 
   BackendTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -307,6 +371,10 @@ Resources:
               Value: !Ref AWS::Region
             - Name: GITHUB_TOKEN_PARAMETER_NAME
               Value: !Sub /${ProjectName}/${Environment}/github-access-token
+            - Name: QUERY_TOPIC_ARN
+              Value: !Ref GitHubQueryTopic
+            - Name: QUERY_QUEUE_URL
+              Value: !Ref GitHubQueryQueue
             - Name: DB_SSL_ROOT_CERT
               Value: /etc/ssl/certs/aws-rds-global-bundle.pem
           LogConfiguration:
@@ -372,3 +440,9 @@ Outputs:
     Value: !Ref BackendCluster
   ServiceName:
     Value: !GetAtt BackendService.Name
+  GitHubQueryTopicArn:
+    Value: !Ref GitHubQueryTopic
+  GitHubQueryQueueUrl:
+    Value: !Ref GitHubQueryQueue
+  GitHubQueryDeadLetterQueueUrl:
+    Value: !Ref GitHubQueryDeadLetterQueue

@@ -4,10 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +27,12 @@ func (f githubLookupFunc) lookup(ctx context.Context, username string) (githubUs
 	return f(ctx, username)
 }
 
+type queryPublisherFunc func(context.Context, queryMessage) error
+
+func (f queryPublisherFunc) publish(ctx context.Context, message queryMessage) error {
+	return f(ctx, message)
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -45,14 +50,6 @@ func (s *memoryStore) save(_ context.Context, request saveUserRequest) (userProf
 	defer s.mu.Unlock()
 
 	now := time.Now().UTC()
-	for i := range s.users {
-		if strings.EqualFold(s.users[i].GitHubUsername, request.GitHubUsername) {
-			createdAt := s.users[i].CreatedAt
-			s.users[i] = profileFromRequest(s.users[i].ID, request, createdAt, now)
-			return s.users[i], false, nil
-		}
-	}
-
 	id, err := newID()
 	if err != nil {
 		return userProfile{}, false, err
@@ -60,6 +57,60 @@ func (s *memoryStore) save(_ context.Context, request saveUserRequest) (userProf
 	user := profileFromRequest(id, request, now, now)
 	s.users = append(s.users, user)
 	return user, true, nil
+}
+
+func (s *memoryStore) createQuery(_ context.Context, username string) (userProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, err := newID()
+	if err != nil {
+		return userProfile{}, err
+	}
+	now := time.Now().UTC()
+	task := userProfile{ID: id, GitHubUsername: username, Status: "pending", CreatedAt: now, UpdatedAt: now}
+	s.users = append(s.users, task)
+	return task, nil
+}
+
+func (s *memoryStore) startQuery(_ context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id && s.users[i].Status == "pending" {
+			s.users[i].Status = "processing"
+			s.users[i].ErrorMessage = ""
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *memoryStore) completeQuery(_ context.Context, id string, request saveUserRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			s.users[i] = profileFromRequest(id, request, s.users[i].CreatedAt, time.Now().UTC())
+			return nil
+		}
+	}
+	return errors.New("query not found")
+}
+
+func (s *memoryStore) failQuery(_ context.Context, id, message string, final bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.users {
+		if s.users[i].ID == id {
+			s.users[i].Status = "pending"
+			if final {
+				s.users[i].Status = "failed"
+			}
+			s.users[i].ErrorMessage = message
+			return nil
+		}
+	}
+	return errors.New("query not found")
 }
 
 func (s *memoryStore) list(_ context.Context) ([]userProfile, error) {
@@ -111,6 +162,7 @@ func profileFromRequest(id string, request saveUserRequest, createdAt, updatedAt
 		Location:       request.Location,
 		Blog:           request.Blog,
 		Email:          request.Email,
+		Status:         "succeeded",
 		CreatedAt:      createdAt,
 		UpdatedAt:      updatedAt,
 	}
@@ -119,92 +171,126 @@ func profileFromRequest(id string, request saveUserRequest, createdAt, updatedAt
 func newTestAPI(t *testing.T) http.Handler {
 	t.Helper()
 	store := &memoryStore{users: make([]userProfile, 0)}
-	return (&api{store: store, allowedOrigin: "*"}).routes()
+	return (&api{store: store, queries: queryPublisherFunc(func(context.Context, queryMessage) error { return nil }), allowedOrigin: "*"}).routes()
 }
 
-func TestLookupGitHubUserAndSave(t *testing.T) {
-	var authorization string
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		authorization = r.Header.Get("Authorization")
-		if r.URL.Path != "/users/octocat" {
-			t.Fatalf("GitHub path = %q, want %q", r.URL.Path, "/users/octocat")
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(`{
-			"login":"octocat",
-			"name":"The Octocat",
-			"bio":"GitHub mascot",
-			"avatar_url":"https://github.com/images/error/octocat_happy.gif",
-			"html_url":"https://github.com/octocat",
-			"company":"GitHub",
-			"location":"San Francisco",
-			"blog":"https://github.blog",
-			"email":null,
-			"public_repos":8,
-			"followers":100,
-			"following":5
-		}`)),
-		}, nil
-	})
-
-	client := newGitHubHTTPClient(staticTokenProvider("test-token"))
-	client.httpClient.Transport = transport
-	client.usersEndpoint = "https://api.github.test/users"
+func TestLookupGitHubUserSubmitsTask(t *testing.T) {
 	store := &memoryStore{users: make([]userProfile, 0)}
-	handler := (&api{store: store, github: client, allowedOrigin: "*"}).routes()
+	var published queryMessage
+	handler := (&api{store: store, queries: queryPublisherFunc(func(_ context.Context, message queryMessage) error {
+		published = message
+		return nil
+	}), allowedOrigin: "*"}).routes()
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/github/profile", bytes.NewBufferString(`{"username":"octocat"}`)))
-	if response.Code != http.StatusCreated {
-		t.Fatalf("POST status = %d, want %d; body = %s", response.Code, http.StatusCreated, response.Body.String())
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("POST status = %d, want %d; body = %s", response.Code, http.StatusAccepted, response.Body.String())
 	}
-	if authorization != "Bearer test-token" {
-		t.Fatalf("Authorization = %q, want Bearer token", authorization)
-	}
-
 	var result struct {
-		GitHub githubUser  `json:"github"`
-		Saved  userProfile `json:"saved"`
+		Message string      `json:"message"`
+		Task    userProfile `json:"task"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
 		t.Fatalf("decode lookup response: %v", err)
 	}
-	if result.GitHub.Login != "octocat" || result.GitHub.PublicRepos != 8 {
-		t.Fatalf("unexpected GitHub user: %+v", result.GitHub)
-	}
-	if result.Saved.GitHubUsername != "octocat" || result.Saved.Name != "The Octocat" {
-		t.Fatalf("unexpected saved user: %+v", result.Saved)
+	if result.Message != "任务已提交" || result.Task.Status != "pending" || published.TaskID != result.Task.ID || published.Username != "octocat" {
+		t.Fatalf("unexpected task response=%+v published=%+v", result, published)
 	}
 }
 
-func TestLookupGitHubUserMapsNotFound(t *testing.T) {
+func TestProcessQueryMapsNotFoundToFailedTask(t *testing.T) {
+	disableQuerySimulation(t)
 	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
 		return githubUser{}, &githubAPIError{StatusCode: http.StatusNotFound}
 	})
-	handler := (&api{
-		store:         &memoryStore{users: make([]userProfile, 0)},
-		github:        lookup,
-		allowedOrigin: "*",
-	}).routes()
-
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/github/profile", bytes.NewBufferString(`{"username":"missing-user"}`)))
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("POST status = %d, want %d; body = %s", response.Code, http.StatusNotFound, response.Body.String())
+	store := &memoryStore{}
+	task, _ := store.createQuery(context.Background(), "missing-user")
+	if err := processQuery(context.Background(), store, lookup, queryMessage{TaskID: task.ID, Username: "missing-user"}, true); err == nil {
+		t.Fatal("processQuery error = nil")
 	}
+	users, _ := store.list(context.Background())
+	if users[0].Status != "failed" || users[0].ErrorMessage != "未找到该 GitHub 用户" {
+		t.Fatalf("task = %+v", users[0])
+	}
+}
+
+func TestProcessQueryCompletesTask(t *testing.T) {
+	disableQuerySimulation(t)
+	name := "The Octocat"
+	lookup := githubLookupFunc(func(_ context.Context, username string) (githubUser, error) {
+		return githubUser{Login: username, Name: &name, AvatarURL: "https://example.com/avatar.png", HTMLURL: "https://github.com/octocat"}, nil
+	})
+	store := &memoryStore{}
+	task, _ := store.createQuery(context.Background(), "octocat")
+	if err := processQuery(context.Background(), store, lookup, queryMessage{TaskID: task.ID, Username: "octocat"}, false); err != nil {
+		t.Fatalf("processQuery: %v", err)
+	}
+	users, _ := store.list(context.Background())
+	if users[0].Status != "succeeded" || users[0].Name != name {
+		t.Fatalf("task = %+v", users[0])
+	}
+}
+
+func TestProcessQueryLeavesRetryableTaskPending(t *testing.T) {
+	disableQuerySimulation(t)
+	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
+		return githubUser{}, errors.New("temporary network error")
+	})
+	store := &memoryStore{}
+	task, _ := store.createQuery(context.Background(), "octocat")
+	if err := processQuery(context.Background(), store, lookup, queryMessage{TaskID: task.ID, Username: "octocat"}, false); err == nil {
+		t.Fatal("processQuery error = nil")
+	}
+	users, _ := store.list(context.Background())
+	if users[0].Status != "pending" || users[0].ErrorMessage == "" {
+		t.Fatalf("task = %+v", users[0])
+	}
+}
+
+func TestProcessQuerySimulatesFailureBeforeGitHubLookup(t *testing.T) {
+	previousDelay := queryProcessingDelay
+	previousFailure := shouldSimulateQueryFailure
+	queryProcessingDelay = 0
+	shouldSimulateQueryFailure = func() bool { return true }
+	t.Cleanup(func() {
+		queryProcessingDelay = previousDelay
+		shouldSimulateQueryFailure = previousFailure
+	})
+
+	lookupCalled := false
+	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
+		lookupCalled = true
+		return githubUser{}, nil
+	})
+	store := &memoryStore{}
+	task, _ := store.createQuery(context.Background(), "octocat")
+	if err := processQuery(context.Background(), store, lookup, queryMessage{TaskID: task.ID, Username: "octocat"}, true); err == nil {
+		t.Fatal("processQuery error = nil")
+	}
+	users, _ := store.list(context.Background())
+	if lookupCalled || users[0].Status != "failed" || users[0].ErrorMessage != "模拟任务失败（50% 概率）" {
+		t.Fatalf("lookupCalled = %v, task = %+v", lookupCalled, users[0])
+	}
+}
+
+func disableQuerySimulation(t *testing.T) {
+	t.Helper()
+	previousDelay := queryProcessingDelay
+	previousFailure := shouldSimulateQueryFailure
+	queryProcessingDelay = 0
+	shouldSimulateQueryFailure = func() bool { return false }
+	t.Cleanup(func() {
+		queryProcessingDelay = previousDelay
+		shouldSimulateQueryFailure = previousFailure
+	})
 }
 
 func TestLookupGitHubUserRejectsInvalidUsername(t *testing.T) {
 	called := false
-	lookup := githubLookupFunc(func(context.Context, string) (githubUser, error) {
-		called = true
-		return githubUser{}, nil
-	})
 	handler := (&api{
 		store:         &memoryStore{users: make([]userProfile, 0)},
-		github:        lookup,
+		queries:       queryPublisherFunc(func(context.Context, queryMessage) error { called = true; return nil }),
 		allowedOrigin: "*",
 	}).routes()
 
@@ -297,7 +383,7 @@ func TestSaveAndListUsers(t *testing.T) {
 	}
 }
 
-func TestSaveUpdatesExistingGitHubUser(t *testing.T) {
+func TestSaveKeepsDuplicateGitHubUserQueries(t *testing.T) {
 	handler := newTestAPI(t)
 
 	firstResponse := httptest.NewRecorder()
@@ -308,8 +394,8 @@ func TestSaveUpdatesExistingGitHubUser(t *testing.T) {
 
 	secondResponse := httptest.NewRecorder()
 	handler.ServeHTTP(secondResponse, httptest.NewRequest(http.MethodPost, "/api/users", bytes.NewBufferString(`{"github_username":"Octocat","bio":"new"}`)))
-	if secondResponse.Code != http.StatusOK {
-		t.Fatalf("second POST status = %d, want %d", secondResponse.Code, http.StatusOK)
+	if secondResponse.Code != http.StatusCreated {
+		t.Fatalf("second POST status = %d, want %d", secondResponse.Code, http.StatusCreated)
 	}
 
 	listResponse := httptest.NewRecorder()
@@ -320,8 +406,8 @@ func TestSaveUpdatesExistingGitHubUser(t *testing.T) {
 	if err := json.NewDecoder(listResponse.Body).Decode(&result); err != nil {
 		t.Fatalf("decode users: %v", err)
 	}
-	if len(result.Users) != 1 || result.Users[0].Bio != "new" {
-		t.Fatalf("users = %+v, want one updated user", result.Users)
+	if len(result.Users) != 2 {
+		t.Fatalf("users = %+v, want two independent records", result.Users)
 	}
 }
 

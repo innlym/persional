@@ -145,25 +145,13 @@ func (s *postgresStore) save(ctx context.Context, request saveUserRequest) (user
 	const query = `
 		INSERT INTO github_users (
 			id, github_username, name, bio, avatar_url, profile_url,
-			company, location, blog, email
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT ((LOWER(github_username))) DO UPDATE SET
-			github_username = EXCLUDED.github_username,
-			name = EXCLUDED.name,
-			bio = EXCLUDED.bio,
-			avatar_url = EXCLUDED.avatar_url,
-			profile_url = EXCLUDED.profile_url,
-			company = EXCLUDED.company,
-			location = EXCLUDED.location,
-			blog = EXCLUDED.blog,
-			email = EXCLUDED.email,
-			updated_at = NOW()
+			company, location, blog, email, status
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'succeeded')
 		RETURNING id, github_username, name, bio, avatar_url, profile_url,
-			company, location, blog, email, created_at, updated_at, (xmax = 0) AS created
+			company, location, blog, email, status, error_message, created_at, updated_at
 	`
 
 	var user userProfile
-	var created bool
 	err = s.pool.QueryRow(
 		ctx,
 		query,
@@ -188,23 +176,92 @@ func (s *postgresStore) save(ctx context.Context, request saveUserRequest) (user
 		&user.Location,
 		&user.Blog,
 		&user.Email,
+		&user.Status,
+		&user.ErrorMessage,
 		&user.CreatedAt,
 		&user.UpdatedAt,
-		&created,
 	)
 	if err != nil {
 		return userProfile{}, false, fmt.Errorf("save user: %w", err)
 	}
 
-	return user, created, nil
+	return user, true, nil
+}
+
+func (s *postgresStore) createQuery(ctx context.Context, username string) (userProfile, error) {
+	id, err := newID()
+	if err != nil {
+		return userProfile{}, fmt.Errorf("create query ID: %w", err)
+	}
+	const query = `
+		INSERT INTO github_users (id, github_username, status)
+		VALUES ($1, $2, 'pending')
+		RETURNING id, github_username, name, bio, avatar_url, profile_url,
+			company, location, blog, email, status, error_message, created_at, updated_at
+	`
+	var user userProfile
+	err = s.pool.QueryRow(ctx, query, id, username).Scan(
+		&user.ID, &user.GitHubUsername, &user.Name, &user.Bio, &user.AvatarURL,
+		&user.ProfileURL, &user.Company, &user.Location, &user.Blog, &user.Email,
+		&user.Status, &user.ErrorMessage, &user.CreatedAt, &user.UpdatedAt,
+	)
+	if err != nil {
+		return userProfile{}, fmt.Errorf("create query: %w", err)
+	}
+	return user, nil
+}
+
+func (s *postgresStore) startQuery(ctx context.Context, id string) (bool, error) {
+	result, err := s.pool.Exec(ctx, `
+		UPDATE github_users SET status = 'processing', error_message = '', updated_at = NOW()
+		WHERE id = $1 AND (
+			status = 'pending' OR (status = 'processing' AND updated_at < NOW() - INTERVAL '55 seconds')
+		)
+	`, id)
+	if err != nil {
+		return false, fmt.Errorf("start query: %w", err)
+	}
+	return result.RowsAffected() > 0, nil
+}
+
+func (s *postgresStore) completeQuery(ctx context.Context, id string, request saveUserRequest) error {
+	result, err := s.pool.Exec(ctx, `
+		UPDATE github_users SET github_username = $2, name = $3, bio = $4,
+			avatar_url = $5, profile_url = $6, company = $7, location = $8,
+			blog = $9, email = $10, status = 'succeeded', error_message = '', updated_at = NOW()
+		WHERE id = $1
+	`, id, request.GitHubUsername, request.Name, request.Bio, request.AvatarURL,
+		request.ProfileURL, request.Company, request.Location, request.Blog, request.Email)
+	if err != nil {
+		return fmt.Errorf("complete query: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("query task %s does not exist", id)
+	}
+	return nil
+}
+
+func (s *postgresStore) failQuery(ctx context.Context, id, message string, final bool) error {
+	status := "pending"
+	if final {
+		status = "failed"
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE github_users SET status = $2, error_message = $3, updated_at = NOW()
+		WHERE id = $1 AND status <> 'succeeded'
+	`, id, status, message)
+	if err != nil {
+		return fmt.Errorf("fail query: %w", err)
+	}
+	return nil
 }
 
 func (s *postgresStore) list(ctx context.Context) ([]userProfile, error) {
 	const query = `
 		SELECT id, github_username, name, bio, avatar_url, profile_url,
-			company, location, blog, email, created_at, updated_at
+			company, location, blog, email, status, error_message, created_at, updated_at
 		FROM github_users
-		ORDER BY created_at ASC, id ASC
+		ORDER BY created_at DESC, id DESC
 	`
 
 	rows, err := s.pool.Query(ctx, query)
@@ -227,6 +284,8 @@ func (s *postgresStore) list(ctx context.Context) ([]userProfile, error) {
 			&user.Location,
 			&user.Blog,
 			&user.Email,
+			&user.Status,
+			&user.ErrorMessage,
 			&user.CreatedAt,
 			&user.UpdatedAt,
 		); err != nil {
@@ -246,10 +305,10 @@ func (s *postgresStore) update(ctx context.Context, id string, request saveUserR
 		UPDATE github_users SET
 			github_username = $2, name = $3, bio = $4, avatar_url = $5,
 			profile_url = $6, company = $7, location = $8, blog = $9,
-			email = $10, updated_at = NOW()
+			email = $10, status = 'succeeded', error_message = '', updated_at = NOW()
 		WHERE id = $1
 		RETURNING id, github_username, name, bio, avatar_url, profile_url,
-			company, location, blog, email, created_at, updated_at
+			company, location, blog, email, status, error_message, created_at, updated_at
 	`
 	var user userProfile
 	err := s.pool.QueryRow(ctx, query, id, request.GitHubUsername, request.Name, request.Bio,
@@ -257,6 +316,7 @@ func (s *postgresStore) update(ctx context.Context, id string, request saveUserR
 		request.Blog, request.Email).Scan(
 		&user.ID, &user.GitHubUsername, &user.Name, &user.Bio, &user.AvatarURL,
 		&user.ProfileURL, &user.Company, &user.Location, &user.Blog, &user.Email,
+		&user.Status, &user.ErrorMessage,
 		&user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil {

@@ -1,6 +1,6 @@
 # Go 后端
 
-这是个人页面项目基于 [Gin](https://gin-gonic.com/) 构建的 Go 后端，使用 PostgreSQL 持久化数据。同一个 GitHub 用户名（忽略大小写）再次保存时会更新原记录，不会产生重复数据。
+这是个人页面项目基于 [Gin](https://gin-gonic.com/) 构建的 Go 后端，使用 PostgreSQL 持久化查询任务。每次查询都会生成独立记录，不按 GitHub 用户名去重。
 
 ## 本地启动
 
@@ -42,6 +42,7 @@ go run .
 - `CORS_ALLOWED_ORIGIN`：允许跨域访问的来源，默认为 `*`。
 - `GITHUB_ACCESS_TOKEN`：仅供本地开发使用的 GitHub Token；设置后优先于 SSM。
 - `GITHUB_TOKEN_PARAMETER_NAME`：AWS 环境中的 SSM SecureString 参数名称。
+- `QUERY_TOPIC_ARN`、`QUERY_QUEUE_URL`：AWS 环境中的 SNS Topic ARN 和 SQS Queue URL；两者未设置时使用本地内存异步队列。
 
 程序启动时会自动加载未提交的 `.env`。也可以在启动前手工导出变量，例如：
 
@@ -68,9 +69,9 @@ curl -X POST http://localhost:8080/api/github/profile \
   -d '{"username":"octocat"}'
 ```
 
-后端会读取 Token、调用 GitHub 用户 API，并将公开资料写入 PostgreSQL。首次保存返回 HTTP `201`，更新已有用户返回 HTTP `200`；响应包含 `github` 和 `saved` 两部分。
+接口先创建 `pending` 任务并发布到 SNS，返回 HTTP `202` 和“任务已提交”。SQS 消费器随后异步处理：每次处理先等待 5 秒，并以 50% 概率触发模拟失败，用于观察重试和死信队列；通过模拟阶段后才调用 GitHub API。任务会依次变为 `processing`、`succeeded` 或 `failed`，AWS 中失败任务最多处理三次，之后进入死信队列。
 
-## 保存或更新 GitHub 用户
+## 手工保存 GitHub 用户
 
 `POST /api/users`
 
@@ -92,7 +93,7 @@ curl -X POST http://localhost:8080/api/users \
   }'
 ```
 
-`github_username` 为必填字段。首次保存返回 HTTP `201`，更新已有用户返回 HTTP `200`。响应包含完整用户内容，以及后端生成的 `id`、`created_at` 和 `updated_at`。
+`github_username` 为必填字段。每次保存都返回 HTTP `201` 并创建独立记录。
 
 ## 查询所有用户
 
@@ -118,6 +119,8 @@ curl http://localhost:8080/api/users
       "location": "San Francisco",
       "blog": "https://github.blog",
       "email": "octocat@github.com",
+      "status": "succeeded",
+      "error_message": "",
       "created_at": "2026-07-20T08:00:00Z",
       "updated_at": "2026-07-20T08:00:00Z"
     }
@@ -145,6 +148,6 @@ go test ./...
 docker build --platform linux/amd64 -t personal-page-backend:local backend
 ```
 
-ECR、ECS/Fargate、internal ALB 和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
+ECR、ECS/Fargate、internal ALB、SNS、SQS、死信队列和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
 密码：pgx 在每次创建新连接前，使用 ECS Task Role 动态签发 RDS IAM Token。GitHub Token 则由
 后端通过 ECS Task Role 从 SSM SecureString 读取并缓存五分钟。完整发布方式见 `infra/README.md`。

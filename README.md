@@ -22,6 +22,8 @@ Browser
   -> Next.js Lambda (VPC)
   -> internal ALB
   -> ECS Service on Fargate
+  -> SNS -> SQS (失败三次 -> DLQ)
+  -> ECS 异步消费者 -> GitHub API
   -> PostgreSQL
 ```
 
@@ -30,7 +32,7 @@ ECS Service 还会注册为 Cloud Map 私有名称：
 用于未来获得网络权限的 VPC 内部服务，不与 ALB 混用。
 
 基础设施复用已有 VPC、私有子网和启用了 IAM 数据库认证的 PostgreSQL。模板不会创建 NAT Gateway 或数据库，
-以免意外产生高成本资源。Lambda 需要访问 GitHub，Fargate 需要拉取 ECR 镜像，因此传入的
+以免意外产生高成本资源。Fargate 需要访问 GitHub、SNS、SQS 并拉取 ECR 镜像，因此传入的
 私有子网必须具有 NAT 出站能力，或者配置了所需的 VPC Endpoint；ALB 要求至少两个不同
 可用区的子网。
 
@@ -69,7 +71,7 @@ npm --prefix front run lint
 ```
 
 发布脚本会依次创建或更新 ECR、构建并推送后端镜像、生成前端 Lambda ZIP 目录，最后
-部署 Lambda、internal ALB、ECS Fargate 和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
+部署 Lambda、internal ALB、ECS Fargate、SNS/SQS/死信队列和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
 动态认证 PostgreSQL，并在运行时读取 SSM SecureString 中的 GitHub Token；Lambda 不接触该 Token。
 
 dev 环境可以完整停机并按需恢复：
