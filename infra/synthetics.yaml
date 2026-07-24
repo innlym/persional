@@ -1,0 +1,189 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CloudWatch Synthetics API canary for the personal page health endpoint
+
+Parameters:
+  CanaryName:
+    Type: String
+    Description: Unique canary name in this AWS account and Region (maximum 21 characters)
+    MinLength: 1
+    MaxLength: 21
+    AllowedPattern: "^[a-z0-9_-]+$"
+    ConstraintDescription: Use at most 21 lowercase letters, numbers, underscores, or hyphens
+  TargetUrl:
+    Type: String
+    Description: Full HTTPS URL of the health endpoint, for example https://example.lambda-url.ap-southeast-1.on.aws/api/health
+    AllowedPattern: "^https://.+$"
+    ConstraintDescription: TargetUrl must be a full HTTPS URL
+  RuntimeVersion:
+    Type: String
+    Default: syn-nodejs-5.1
+    Description: Supported CloudWatch Synthetics Node.js runtime version
+
+Resources:
+  CanaryArtifactsBucket:
+    Type: AWS::S3::Bucket
+    # Remove the bucket if initial stack creation rolls back, but retain it
+    # when an established stack is intentionally deleted.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldCanaryArtifacts
+            Status: Enabled
+            ExpirationInDays: 31
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CanaryExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              # Synthetics creates a Lambda function that assumes this role.
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteCanaryArtifacts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub ${CanaryArtifactsBucket.Arn}/canary/*
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt CanaryArtifactsBucket.Arn
+              - Effect: Allow
+                Action: s3:ListAllMyBuckets
+                Resource: "*"
+        - PolicyName: PublishCanaryTelemetry
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/cwsyn-${CanaryName}-*
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CloudWatchSynthetics
+
+  HealthCanary:
+    Type: AWS::Synthetics::Canary
+    Properties:
+      Name: !Ref CanaryName
+      ArtifactS3Location: !Sub s3://${CanaryArtifactsBucket}/canary
+      ExecutionRoleArn: !GetAtt CanaryExecutionRole.Arn
+      RuntimeVersion: !Ref RuntimeVersion
+      StartCanaryAfterCreation: true
+      SuccessRetentionPeriod: 31
+      FailureRetentionPeriod: 31
+      Schedule:
+        Expression: rate(5 minutes)
+        DurationInSeconds: 0
+      RunConfig:
+        TimeoutInSeconds: 30
+        MemoryInMB: 960
+        ActiveTracing: false
+        EnvironmentVariables:
+          TARGET_URL: !Ref TargetUrl
+      Code:
+        Handler: index.handler
+        Script: |
+          "use strict";
+
+          exports.handler = async () => {
+            const targetUrl = process.env.TARGET_URL;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000);
+
+            try {
+              const response = await fetch(targetUrl, {
+                method: "GET",
+                headers: {
+                  accept: "application/json",
+                  "cache-control": "no-cache",
+                  "user-agent": "personal-page-synthetics-canary/1.0",
+                },
+                redirect: "follow",
+                signal: controller.signal,
+              });
+              const responseBody = await response.text();
+
+              if (!response.ok) {
+                throw new Error(`Health check returned HTTP ${response.status}`);
+              }
+
+              let payload;
+              try {
+                payload = JSON.parse(responseBody);
+              } catch {
+                throw new Error("Health check did not return valid JSON");
+              }
+
+              if (payload.status !== "ok") {
+                throw new Error(`Unexpected health status: ${String(payload.status)}`);
+              }
+
+              console.log(`Health check succeeded with HTTP ${response.status}`);
+            } finally {
+              clearTimeout(timeout);
+            }
+          };
+      Tags:
+        - Key: Name
+          Value: !Ref CanaryName
+        - Key: Component
+          Value: monitoring
+
+  HealthCanaryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${CanaryName}-failed
+      AlarmDescription: !Sub ${CanaryName} failed twice in two consecutive evaluation periods
+      Namespace: CloudWatchSynthetics
+      MetricName: SuccessPercent
+      Dimensions:
+        - Name: CanaryName
+          Value: !Ref CanaryName
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 100
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  CanaryName:
+    Description: CloudWatch Synthetics canary name
+    Value: !Ref HealthCanary
+  AlarmName:
+    Description: CloudWatch alarm that tracks canary availability
+    Value: !Ref HealthCanaryAlarm
+  ArtifactBucketName:
+    Description: S3 bucket containing canary artifacts; retained when the stack is deleted
+    Value: !Ref CanaryArtifactsBucket

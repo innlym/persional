@@ -4,6 +4,7 @@
 
 - `ecr.yaml`：跨环境共用的后端 ECR Repository。仓库使用 `Retain` 策略，删除栈不会删除镜像。
 - `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、SNS、SQS、死信队列、Cloud Map、IAM、日志组和安全组。
+- `synthetics.yaml`：独立的 CloudWatch Synthetics 健康巡检、制品 S3 Bucket、最小权限 IAM Role 和失败告警。
 - `samconfig.toml`：SAM 默认区域及交互式部署默认值；自动发布脚本会显式传入关键参数。
 
 模板有意不创建 VPC、NAT Gateway 或 PostgreSQL。它们通常具有独立生命周期，
@@ -99,6 +100,34 @@ set +a
 发布脚本给镜像使用当前 Git commit 的短 SHA 标签，并把带标签的不可变 URI传给任务定义。
 正式生产环境建议把 `BACKEND_DESIRED_COUNT` 设置为至少 2。
 
+## 部署 Synthetics 巡检
+
+应用栈部署完成后，取得 `FrontUrl`，并让 Canary 请求公开的 `/api/health` 接口：
+
+```bash
+front_url="$(aws cloudformation describe-stacks \
+  --region ap-southeast-1 \
+  --stack-name personal-page-dev \
+  --query 'Stacks[0].Outputs[?OutputKey==`FrontUrl`].OutputValue' \
+  --output text)"
+
+aws cloudformation deploy \
+  --region ap-southeast-1 \
+  --stack-name personal-page-dev-synthetics \
+  --template-file infra/synthetics.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    CanaryName=pp-dev-health \
+    "TargetUrl=${front_url}api/health"
+```
+
+默认每 5 分钟巡检一次，并同时验证 HTTP 状态码和响应 JSON 中的 `status: ok`。连续两个
+周期失败（或没有数据）后，`${CanaryName}-failed` CloudWatch Alarm 进入 `ALARM`。模板不默认
+绑定通知目标；需要通知时，可为该 Alarm 增加 SNS `AlarmActions`。
+
+巡检成功和失败记录保留 31 天，S3 制品也通过 Lifecycle 在 31 天后清理。为避免删除非空桶导致
+CloudFormation 删除失败，制品桶在删除栈后会保留；确认不再需要其中数据后再手工删除。
+
 ## 停止和恢复 dev
 
 ```bash
@@ -134,6 +163,7 @@ VPC 和数据库数据不会被停机脚本删除。
 ```bash
 sam validate --lint --template-file infra/template.yaml
 sam validate --lint --template-file infra/ecr.yaml
+sam validate --lint --template-file infra/synthetics.yaml
 ```
 
-`sam validate --lint` 会在本地检查主 SAM 模板和 ECR CloudFormation 模板。
+`sam validate --lint` 会在本地检查主 SAM 模板、ECR 和 Synthetics CloudFormation 模板。
