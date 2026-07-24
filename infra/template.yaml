@@ -44,6 +44,28 @@ Parameters:
     Type: Number
     Default: 1
     MinValue: 1
+  BackendLane:
+    Type: String
+    Default: blue
+    AllowedValues:
+      - blue
+      - green
+    Description: Message lane used by the task definition created for this release
+  BackendCanaryPercent:
+    Type: Number
+    Default: 5
+    MinValue: 0.1
+    MaxValue: 100
+  BackendCanaryBakeTimeMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    MaxValue: 1440
+  BackendBakeTimeMinutes:
+    Type: Number
+    Default: 10
+    MinValue: 0
+    MaxValue: 1440
   BackendCpu:
     Type: String
     Default: "256"
@@ -58,11 +80,20 @@ Parameters:
       - "512"
       - "1024"
       - "2048"
+
+Conditions:
+  UseBlueBackendLane: !Equals [!Ref BackendLane, blue]
+
 Resources:
   GitHubQueryTopic:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub ${ProjectName}-${Environment}-github-queries
+
+  GitHubQueryGreenTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${Environment}-github-queries-green
 
   GitHubQueryDeadLetterQueue:
     Type: AWS::SQS::Queue
@@ -91,11 +122,39 @@ Resources:
       Endpoint: !GetAtt GitHubQueryQueue.Arn
       RawMessageDelivery: true
 
+  GitHubQueryGreenDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-github-queries-green-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  GitHubQueryGreenQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Environment}-github-queries-green
+      ReceiveMessageWaitTimeSeconds: 20
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GitHubQueryGreenDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  GitHubQueryGreenSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GitHubQueryGreenTopic
+      Protocol: sqs
+      Endpoint: !GetAtt GitHubQueryGreenQueue.Arn
+      RawMessageDelivery: true
+
   GitHubQueryQueuePolicy:
     Type: AWS::SQS::QueuePolicy
     Properties:
       Queues:
         - !Ref GitHubQueryQueue
+        - !Ref GitHubQueryGreenQueue
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -107,6 +166,14 @@ Resources:
             Condition:
               ArnEquals:
                 aws:SourceArn: !Ref GitHubQueryTopic
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GitHubQueryGreenQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref GitHubQueryGreenTopic
 
   FrontSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -222,6 +289,24 @@ Resources:
       Matcher:
         HttpCode: "200"
 
+  BackendAlternateTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-${Environment}-backend-alt
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckProtocol: HTTP
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      Matcher:
+        HttpCode: "200"
+
   BackendListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -229,8 +314,30 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            ContentType: text/plain
+            MessageBody: Not found
+            StatusCode: "404"
+
+  BackendProductionListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref BackendListener
+      Priority: 1
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - "/*"
+      Actions:
         - Type: forward
-          TargetGroupArn: !Ref BackendTargetGroup
+          ForwardConfig:
+            TargetGroups:
+              - TargetGroupArn: !Ref BackendTargetGroup
+                Weight: 1
+              - TargetGroupArn: !Ref BackendAlternateTargetGroup
+                Weight: 0
 
   ServiceDiscoveryNamespace:
     Type: AWS::ServiceDiscovery::PrivateDnsNamespace
@@ -286,6 +393,21 @@ Resources:
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
+  BackendLoadBalancerInfrastructureRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonECSInfrastructureRolePolicyForLoadBalancers
+
   BackendTaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -322,14 +444,18 @@ Resources:
               - Effect: Allow
                 Action:
                   - sns:Publish
-                Resource: !Ref GitHubQueryTopic
+                Resource:
+                  - !Ref GitHubQueryTopic
+                  - !Ref GitHubQueryGreenTopic
               - Effect: Allow
                 Action:
                   - sqs:ReceiveMessage
                   - sqs:DeleteMessage
                   - sqs:ChangeMessageVisibility
                   - sqs:GetQueueAttributes
-                Resource: !GetAtt GitHubQueryQueue.Arn
+                Resource:
+                  - !GetAtt GitHubQueryQueue.Arn
+                  - !GetAtt GitHubQueryGreenQueue.Arn
 
   BackendTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -372,9 +498,17 @@ Resources:
             - Name: GITHUB_TOKEN_PARAMETER_NAME
               Value: !Sub /${ProjectName}/${Environment}/github-access-token
             - Name: QUERY_TOPIC_ARN
-              Value: !Ref GitHubQueryTopic
+              Value: !If
+                - UseBlueBackendLane
+                - !Ref GitHubQueryTopic
+                - !Ref GitHubQueryGreenTopic
             - Name: QUERY_QUEUE_URL
-              Value: !Ref GitHubQueryQueue
+              Value: !If
+                - UseBlueBackendLane
+                - !Ref GitHubQueryQueue
+                - !Ref GitHubQueryGreenQueue
+            - Name: QUERY_LANE
+              Value: !Ref BackendLane
             - Name: DB_SSL_ROOT_CERT
               Value: /etc/ssl/certs/aws-rds-global-bundle.pem
           LogConfiguration:
@@ -392,10 +526,48 @@ Resources:
             Retries: 3
             StartPeriod: 20
 
+  BackendPrimaryTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-${Environment}-backend-primary-target-5xx
+      AlarmDescription: Roll back a backend deployment when the primary target group returns 5xx responses
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt InternalLoadBalancer.LoadBalancerFullName
+        - Name: TargetGroup
+          Value: !GetAtt BackendTargetGroup.TargetGroupFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  BackendAlternateTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-${Environment}-backend-alternate-target-5xx
+      AlarmDescription: Roll back a backend deployment when the alternate target group returns 5xx responses
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt InternalLoadBalancer.LoadBalancerFullName
+        - Name: TargetGroup
+          Value: !GetAtt BackendAlternateTargetGroup.TargetGroupFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
   BackendService:
     Type: AWS::ECS::Service
-    DependsOn:
-      - BackendListener
     Properties:
       ServiceName: backend
       Cluster: !Ref BackendCluster
@@ -407,9 +579,22 @@ Resources:
         - CapacityProvider: FARGATE
           Base: 1
           Weight: 1
+      DeploymentController:
+        Type: ECS
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        Strategy: CANARY
+        CanaryConfiguration:
+          CanaryPercent: !Ref BackendCanaryPercent
+          CanaryBakeTimeInMinutes: !Ref BackendCanaryBakeTimeMinutes
+        BakeTimeInMinutes: !Ref BackendBakeTimeMinutes
+        Alarms:
+          AlarmNames:
+            - !Ref BackendPrimaryTarget5xxAlarm
+            - !Ref BackendAlternateTarget5xxAlarm
+          Enable: true
+          Rollback: true
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: true
@@ -417,6 +602,10 @@ Resources:
         - ContainerName: backend
           ContainerPort: 8080
           TargetGroupArn: !Ref BackendTargetGroup
+          AdvancedConfiguration:
+            AlternateTargetGroupArn: !Ref BackendAlternateTargetGroup
+            ProductionListenerRule: !Ref BackendProductionListenerRule
+            RoleArn: !GetAtt BackendLoadBalancerInfrastructureRole.Arn
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
@@ -441,8 +630,23 @@ Outputs:
   ServiceName:
     Value: !GetAtt BackendService.Name
   GitHubQueryTopicArn:
+    Description: Blue worker lane topic ARN (the original topic retained for compatibility)
     Value: !Ref GitHubQueryTopic
+  GitHubQueryGreenTopicArn:
+    Description: Green worker lane topic ARN
+    Value: !Ref GitHubQueryGreenTopic
   GitHubQueryQueueUrl:
+    Description: Blue worker lane queue URL (the original queue retained for compatibility)
     Value: !Ref GitHubQueryQueue
   GitHubQueryDeadLetterQueueUrl:
+    Description: Blue worker lane dead-letter queue URL
     Value: !Ref GitHubQueryDeadLetterQueue
+  GitHubQueryGreenQueueUrl:
+    Description: Green worker lane queue URL
+    Value: !Ref GitHubQueryGreenQueue
+  GitHubQueryGreenDeadLetterQueueUrl:
+    Description: Green worker lane dead-letter queue URL
+    Value: !Ref GitHubQueryGreenDeadLetterQueue
+  ActiveBackendLane:
+    Description: Message lane used by the active backend task definition after a successful deployment
+    Value: !Ref BackendLane

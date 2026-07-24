@@ -42,7 +42,8 @@ go run .
 - `CORS_ALLOWED_ORIGIN`：允许跨域访问的来源，默认为 `*`。
 - `GITHUB_ACCESS_TOKEN`：仅供本地开发使用的 GitHub Token；设置后优先于 SSM。
 - `GITHUB_TOKEN_PARAMETER_NAME`：AWS 环境中的 SSM SecureString 参数名称。
-- `QUERY_TOPIC_ARN`、`QUERY_QUEUE_URL`：AWS 环境中的 SNS Topic ARN 和 SQS Queue URL；两者未设置时使用本地内存异步队列。
+- `QUERY_TOPIC_ARN`、`QUERY_QUEUE_URL`：AWS 环境中当前 release lane 的 SNS Topic ARN 和 SQS Queue URL；两者未设置时使用本地内存异步队列。
+- `QUERY_LANE`：配置 AWS 队列时必须为 `blue` 或 `green`；发布消息会携带同值的 `worker_lane` 属性。
 
 程序启动时会自动加载未提交的 `.env`。也可以在启动前手工导出变量，例如：
 
@@ -148,6 +149,6 @@ go test ./...
 docker build --platform linux/amd64 -t personal-page-backend:local backend
 ```
 
-ECR、ECS/Fargate、internal ALB、SNS、SQS、死信队列和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
+ECR、ECS/Fargate、internal ALB、blue/green SNS/SQS、死信队列和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
 密码：pgx 在每次创建新连接前，使用 ECS Task Role 动态签发 RDS IAM Token。GitHub Token 则由
 后端通过 ECS Task Role 从 SSM SecureString 读取并缓存五分钟。完整发布方式见 `infra/README.md`。

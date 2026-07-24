@@ -16,11 +16,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
+	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
-	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 )
 
 const maxQueryAttempts = 3
+
+const (
+	queryLaneBlue  = "blue"
+	queryLaneGreen = "green"
+)
 
 var (
 	queryProcessingDelay       = 5 * time.Second
@@ -47,6 +53,7 @@ type snsPublishAPI interface {
 type snsQueryPublisher struct {
 	client   snsPublishAPI
 	topicARN string
+	lane     string
 }
 
 func (p *snsQueryPublisher) publish(ctx context.Context, message queryMessage) error {
@@ -54,7 +61,16 @@ func (p *snsQueryPublisher) publish(ctx context.Context, message queryMessage) e
 	if err != nil {
 		return fmt.Errorf("encode query message: %w", err)
 	}
-	_, err = p.client.Publish(ctx, &sns.PublishInput{TopicArn: aws.String(p.topicARN), Message: aws.String(string(body))})
+	_, err = p.client.Publish(ctx, &sns.PublishInput{
+		TopicArn: aws.String(p.topicARN),
+		Message:  aws.String(string(body)),
+		MessageAttributes: map[string]snstypes.MessageAttributeValue{
+			"worker_lane": {
+				DataType:    aws.String("String"),
+				StringValue: aws.String(p.lane),
+			},
+		},
+	})
 	if err != nil {
 		return fmt.Errorf("publish query message to SNS: %w", err)
 	}
@@ -75,8 +91,8 @@ func (w *sqsQueryWorker) run(ctx context.Context) {
 			MaxNumberOfMessages: 10,
 			WaitTimeSeconds:     20,
 			VisibilityTimeout:   60,
-			MessageSystemAttributeNames: []types.MessageSystemAttributeName{
-				types.MessageSystemAttributeNameApproximateReceiveCount,
+			MessageSystemAttributeNames: []sqstypes.MessageSystemAttributeName{
+				sqstypes.MessageSystemAttributeNameApproximateReceiveCount,
 			},
 		})
 		if err != nil {
@@ -94,7 +110,7 @@ func (w *sqsQueryWorker) run(ctx context.Context) {
 				w.delete(ctx, aws.ToString(message.ReceiptHandle))
 				continue
 			}
-			attempt, _ := strconv.Atoi(message.Attributes[string(types.MessageSystemAttributeNameApproximateReceiveCount)])
+			attempt, _ := strconv.Atoi(message.Attributes[string(sqstypes.MessageSystemAttributeNameApproximateReceiveCount)])
 			if attempt == 0 {
 				attempt = 1
 			}
@@ -237,12 +253,17 @@ func newQueryQueue(ctx context.Context, store userStore, github githubLookup) (q
 	if topicARN == "" || queueURL == "" {
 		return nil, nil, fmt.Errorf("QUERY_TOPIC_ARN and QUERY_QUEUE_URL must be configured together")
 	}
+	lane := strings.ToLower(strings.TrimSpace(os.Getenv("QUERY_LANE")))
+	if lane != queryLaneBlue && lane != queryLaneGreen {
+		return nil, nil, fmt.Errorf("QUERY_LANE must be blue or green when the AWS query queue is configured")
+	}
 	region := envOrDefault("AWS_REGION", os.Getenv("AWS_DEFAULT_REGION"))
 	config, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load AWS config for query queue: %w", err)
 	}
-	return &snsQueryPublisher{client: sns.NewFromConfig(config), topicARN: topicARN}, &sqsQueryWorker{
+	slog.Info("已配置 AWS 异步查询通道", "lane", lane)
+	return &snsQueryPublisher{client: sns.NewFromConfig(config), topicARN: topicARN, lane: lane}, &sqsQueryWorker{
 		client: sqs.NewFromConfig(config), queueURL: queueURL, store: store, github: github,
 	}, nil
 }

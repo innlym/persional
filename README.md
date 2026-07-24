@@ -22,7 +22,7 @@ Browser
   -> Next.js Lambda (VPC)
   -> internal ALB
   -> ECS Service on Fargate
-  -> SNS -> SQS (失败三次 -> DLQ)
+  -> SNS/SQS blue/green lanes (各自失败三次 -> DLQ)
   -> ECS 异步消费者 -> GitHub API
   -> PostgreSQL
 ```
@@ -64,14 +64,19 @@ npm --prefix front run lint
 
 ## 发布
 
-完整前置条件和参数说明见 [infra/README.md](infra/README.md)。配置环境变量后执行：
+GitHub Actions OIDC、发布角色和 Environment 的配置步骤见
+[GitHub Actions 发布说明](docs/github-actions-deploy.md)。推送到 `main` 会自动发布 `dev`，
+`prod` 从 Actions 页手工触发并经过 Environment 审批。
+
+需要从本地发布时，完整前置条件和参数说明见 [infra/README.md](infra/README.md)。配置环境变量后执行：
 
 ```bash
 ./scripts/deploy.sh
 ```
 
 发布脚本会依次创建或更新 ECR、构建并推送后端镜像、生成前端 Lambda ZIP 目录，最后
-部署 Lambda、internal ALB、ECS Fargate、SNS/SQS/死信队列和 Cloud Map。ECS Task Role 使用 `rds-db:connect`
+部署 Lambda、internal ALB、ECS Fargate、SNS/SQS 双消息通道、死信队列和 Cloud Map。后端更新使用
+ECS Canary，先向新版本切少量流量，观察期内出现目标组 5xx 会自动回滚。ECS Task Role 使用 `rds-db:connect`
 动态认证 PostgreSQL，并在运行时读取 SSM SecureString 中的 GitHub Token；Lambda 不接触该 Token。
 
 dev 环境可以完整停机并按需恢复：

@@ -1,0 +1,161 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - prod
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ github.event_name == 'push' && 'dev' || inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment:
+      name: ${{ github.event_name == 'push' && 'dev' || inputs.environment }}
+    concurrency:
+      group: deploy-${{ github.event_name == 'push' && 'dev' || inputs.environment }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+      ENVIRONMENT: ${{ github.event_name == 'push' && 'dev' || inputs.environment }}
+      PROJECT_NAME: ${{ vars.PROJECT_NAME || 'personal-page' }}
+      VPC_ID: ${{ vars.VPC_ID }}
+      PRIVATE_SUBNET_IDS: ${{ vars.PRIVATE_SUBNET_IDS }}
+      DATABASE_ENDPOINT: ${{ vars.DATABASE_ENDPOINT }}
+      DATABASE_PORT: ${{ vars.DATABASE_PORT || '5432' }}
+      DATABASE_NAME: ${{ vars.DATABASE_NAME }}
+      DATABASE_USER: ${{ vars.DATABASE_USER }}
+      DATABASE_RESOURCE_ID: ${{ vars.DATABASE_RESOURCE_ID }}
+      DATABASE_SECURITY_GROUP_ID: ${{ vars.DATABASE_SECURITY_GROUP_ID }}
+      BACKEND_DESIRED_COUNT: ${{ vars.BACKEND_DESIRED_COUNT || '1' }}
+      BACKEND_CANARY_PERCENT: ${{ vars.BACKEND_CANARY_PERCENT || '5' }}
+      BACKEND_CANARY_BAKE_TIME_MINUTES: ${{ vars.BACKEND_CANARY_BAKE_TIME_MINUTES || '10' }}
+      BACKEND_BAKE_TIME_MINUTES: ${{ vars.BACKEND_BAKE_TIME_MINUTES || '10' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: front/package-lock.json
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Set up AWS SAM CLI
+        uses: aws-actions/setup-sam@v3
+        with:
+          use-installer: true
+          token: ${{ github.token }}
+
+      - name: Install frontend dependencies
+        run: npm --prefix front ci
+
+      - name: Validate application
+        run: |
+          npm --prefix front run lint
+          (
+            cd backend
+            go test ./...
+            go vet ./...
+          )
+          sam validate --lint --template-file infra/ecr.yaml
+          sam validate --lint --template-file infra/template.yaml
+          sam validate --lint --template-file infra/synthetics.yaml
+          bash -n scripts/deploy.sh
+
+      - name: Validate deployment configuration
+        env:
+          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          required_variables=(
+            AWS_ACCOUNT_ID
+            AWS_DEPLOY_ROLE_ARN
+            VPC_ID
+            PRIVATE_SUBNET_IDS
+            DATABASE_ENDPOINT
+            DATABASE_NAME
+            DATABASE_USER
+            DATABASE_RESOURCE_ID
+            DATABASE_SECURITY_GROUP_ID
+          )
+
+          missing_variables=()
+          for variable_name in "${required_variables[@]}"; do
+            if [[ -z "${!variable_name:-}" ]]; then
+              missing_variables+=("$variable_name")
+            fi
+          done
+
+          if (( ${#missing_variables[@]} > 0 )); then
+            echo "Missing GitHub Environment variables: ${missing_variables[*]}" >&2
+            exit 2
+          fi
+
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: github-actions-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Deploy application
+        run: ./scripts/deploy.sh
+
+      - name: Verify public health endpoint
+        run: |
+          stack_name="${PROJECT_NAME}-${ENVIRONMENT}"
+          front_url="$(aws cloudformation describe-stacks \
+            --region "$AWS_REGION" \
+            --stack-name "$stack_name" \
+            --query 'Stacks[0].Outputs[?OutputKey==`FrontUrl`].OutputValue' \
+            --output text)"
+
+          if [[ -z "$front_url" || "$front_url" == "None" ]]; then
+            echo "FrontUrl was not found in stack ${stack_name}." >&2
+            exit 1
+          fi
+
+          health_url="${front_url%/}/api/health"
+          for attempt in {1..12}; do
+            if curl --fail --silent --show-error \
+              --connect-timeout 10 \
+              --max-time 30 \
+              "$health_url"; then
+              echo
+              echo "Health check passed: ${health_url}"
+              exit 0
+            fi
+
+            echo "Health check attempt ${attempt}/12 failed; retrying in 10 seconds..."
+            sleep 10
+          done
+
+          echo "Health check failed: ${health_url}" >&2
+          exit 1

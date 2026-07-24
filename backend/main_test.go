@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 )
@@ -42,6 +43,12 @@ func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) 
 type ssmGetParameterFunc func(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
 
 func (f ssmGetParameterFunc) GetParameter(ctx context.Context, input *ssm.GetParameterInput, options ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return f(ctx, input, options...)
+}
+
+type snsPublishFunc func(context.Context, *sns.PublishInput, ...func(*sns.Options)) (*sns.PublishOutput, error)
+
+func (f snsPublishFunc) Publish(ctx context.Context, input *sns.PublishInput, options ...func(*sns.Options)) (*sns.PublishOutput, error) {
 	return f(ctx, input, options...)
 }
 
@@ -196,6 +203,48 @@ func TestLookupGitHubUserSubmitsTask(t *testing.T) {
 	}
 	if result.Message != "任务已提交" || result.Task.Status != "pending" || published.TaskID != result.Task.ID || published.Username != "octocat" {
 		t.Fatalf("unexpected task response=%+v published=%+v", result, published)
+	}
+}
+
+func TestSNSQueryPublisherRoutesMessageToConfiguredLane(t *testing.T) {
+	var published *sns.PublishInput
+	publisher := &snsQueryPublisher{
+		client: snsPublishFunc(func(_ context.Context, input *sns.PublishInput, _ ...func(*sns.Options)) (*sns.PublishOutput, error) {
+			published = input
+			return &sns.PublishOutput{}, nil
+		}),
+		topicARN: "arn:aws:sns:ap-southeast-1:123456789012:queries",
+		lane:     queryLaneGreen,
+	}
+
+	message := queryMessage{TaskID: "task-1", Username: "octocat"}
+	if err := publisher.publish(context.Background(), message); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if published == nil {
+		t.Fatal("SNS Publish was not called")
+	}
+	attribute, ok := published.MessageAttributes["worker_lane"]
+	if !ok || aws.ToString(attribute.DataType) != "String" || aws.ToString(attribute.StringValue) != queryLaneGreen {
+		t.Fatalf("worker_lane attribute = %+v", attribute)
+	}
+	var body queryMessage
+	if err := json.Unmarshal([]byte(aws.ToString(published.Message)), &body); err != nil {
+		t.Fatalf("decode published message: %v", err)
+	}
+	if body != message {
+		t.Fatalf("published message = %+v, want %+v", body, message)
+	}
+}
+
+func TestNewQueryQueueRejectsInvalidLane(t *testing.T) {
+	t.Setenv("QUERY_TOPIC_ARN", "arn:aws:sns:ap-southeast-1:123456789012:queries")
+	t.Setenv("QUERY_QUEUE_URL", "https://sqs.ap-southeast-1.amazonaws.com/123456789012/queries")
+	t.Setenv("QUERY_LANE", "candidate")
+
+	_, _, err := newQueryQueue(context.Background(), &memoryStore{}, nil)
+	if err == nil || err.Error() != "QUERY_LANE must be blue or green when the AWS query queue is configured" {
+		t.Fatalf("newQueryQueue error = %v", err)
 	}
 }
 

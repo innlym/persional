@@ -8,6 +8,9 @@ environment="${ENVIRONMENT:-dev}"
 region="${AWS_REGION:-ap-southeast-1}"
 project_name="${PROJECT_NAME:-personal-page}"
 desired_count="${BACKEND_DESIRED_COUNT:-1}"
+canary_percent="${BACKEND_CANARY_PERCENT:-5}"
+canary_bake_time="${BACKEND_CANARY_BAKE_TIME_MINUTES:-10}"
+backend_bake_time="${BACKEND_BAKE_TIME_MINUTES:-10}"
 
 : "${VPC_ID:?Set VPC_ID to the target VPC ID}"
 : "${PRIVATE_SUBNET_IDS:?Set PRIVATE_SUBNET_IDS to at least two comma-separated private subnet IDs}"
@@ -32,6 +35,41 @@ done
 
 registry_stack="${project_name}-registry"
 application_stack="${project_name}-${environment}"
+
+backend_lane="${BACKEND_LANE:-}"
+if [[ -z "$backend_lane" ]]; then
+  stack_lookup="$(aws cloudformation describe-stacks \
+    --region "$region" \
+    --stack-name "$application_stack" \
+    --query 'Stacks[0].StackStatus' \
+    --output text 2>&1)" && stack_exists=true || stack_exists=false
+
+  if [[ "$stack_exists" == true ]]; then
+    current_backend_lane="$(aws cloudformation describe-stacks \
+      --region "$region" \
+      --stack-name "$application_stack" \
+      --query 'Stacks[0].Parameters[?ParameterKey==`BackendLane`].ParameterValue' \
+      --output text)"
+    case "$current_backend_lane" in
+      blue) backend_lane="green" ;;
+      green) backend_lane="blue" ;;
+      ""|None) backend_lane="green" ;;
+      *) echo "Unexpected BackendLane in ${application_stack}: ${current_backend_lane}" >&2; exit 2 ;;
+    esac
+  elif [[ "$stack_lookup" == *"does not exist"* ]]; then
+    backend_lane="blue"
+  else
+    echo "$stack_lookup" >&2
+    exit 1
+  fi
+fi
+
+case "$backend_lane" in
+  blue|green) ;;
+  *) echo "BACKEND_LANE must be blue or green" >&2; exit 2 ;;
+esac
+
+echo "Backend release lane: ${backend_lane}; canary: ${canary_percent}% for ${canary_bake_time} minutes."
 
 echo "Deploying the shared backend registry..."
 aws cloudformation deploy \
@@ -81,7 +119,11 @@ sam deploy \
     "DatabaseUser=$DATABASE_USER" \
     "DatabaseResourceId=$DATABASE_RESOURCE_ID" \
     "DatabaseSecurityGroupId=$DATABASE_SECURITY_GROUP_ID" \
-    "BackendDesiredCount=$desired_count"
+    "BackendDesiredCount=$desired_count" \
+    "BackendLane=$backend_lane" \
+    "BackendCanaryPercent=$canary_percent" \
+    "BackendCanaryBakeTimeMinutes=$canary_bake_time" \
+    "BackendBakeTimeMinutes=$backend_bake_time"
 
 aws cloudformation describe-stacks \
   --region "$region" \

@@ -3,7 +3,7 @@
 ## 资源边界
 
 - `ecr.yaml`：跨环境共用的后端 ECR Repository。仓库使用 `Retain` 策略，删除栈不会删除镜像。
-- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、SNS、SQS、死信队列、Cloud Map、IAM、日志组和安全组。
+- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、blue/green SNS/SQS 通道、死信队列、Cloud Map、IAM、日志组和安全组。
 - `synthetics.yaml`：独立的 CloudWatch Synthetics 健康巡检、制品 S3 Bucket、最小权限 IAM Role 和失败告警。
 - `samconfig.toml`：SAM 默认区域及交互式部署默认值；自动发布脚本会显式传入关键参数。
 
@@ -55,6 +55,10 @@ CA Bundle 和 `sslmode=verify-full` 验证数据库身份。
 
 ## 配置并发布
 
+推荐通过 GitHub Actions 和 OIDC 发布，仓库、AWS Role 及 Environment 的配置见
+[GitHub Actions 发布说明](../docs/github-actions-deploy.md)。以下步骤保留给本地发布和故障排查；
+两种方式都会调用同一个 `scripts/deploy.sh`。
+
 发布前，在与应用相同的 AWS Region 创建名为
 `/personal-page/dev/github-access-token`（生产环境使用 `/personal-page/prod/github-access-token`）
 的 Parameter Store 参数，类型选择 `SecureString`，值为 GitHub Personal Access Token。参数值不要写入本仓库；
@@ -96,9 +100,38 @@ set +a
 | `DATABASE_RESOURCE_ID` | Aurora `DbClusterResourceId` 或 RDS `DbiResourceId` |
 | `DATABASE_SECURITY_GROUP_ID` | 数据库当前使用的安全组 ID |
 | `BACKEND_DESIRED_COUNT` | Fargate Task 数量，默认 1 |
+| `BACKEND_CANARY_PERCENT` | 首阶段发送到新后端版本的 HTTP 流量百分比，默认 5 |
+| `BACKEND_CANARY_BAKE_TIME_MINUTES` | Canary 流量观察时间，默认 10 分钟 |
+| `BACKEND_BAKE_TIME_MINUTES` | 全量切换后保留旧版本的时间，默认 10 分钟 |
+| `BACKEND_LANE` | 可选的 `blue`/`green` 紧急覆盖；正常由发布脚本自动轮换 |
 
 发布脚本给镜像使用当前 Git commit 的短 SHA 标签，并把带标签的不可变 URI传给任务定义。
 正式生产环境建议把 `BACKEND_DESIRED_COUNT` 设置为至少 2。
+
+## 后端灰度发布
+
+后端使用 ECS 原生 Canary 和两个 ALB Target Group。默认先把 5% HTTP 流量切给新 Service
+Revision，等待 10 分钟后切到 100%，再保留旧 Revision 10 分钟。任一 Target Group 在部署期间
+返回 5xx 会触发 CloudWatch Alarm 和自动回滚。
+
+API 和异步 Worker 仍运行在同一个容器中，但消息不会在新旧 Worker 间竞争。模板维护两个可轮换
+的消息通道：原有 Topic/Queue 作为 `blue`，新增 Topic/Queue 作为 `green`。每个 Revision 通过
+`QUERY_LANE` 选择自己的 Topic 和 Queue，消息同时携带 `worker_lane` 属性用于追踪。因此 5%
+新版 HTTP 请求产生的异步任务也只进入新版 Worker 通道。
+
+`scripts/deploy.sh` 会读取栈当前的 `BackendLane` 并为下一版本选择另一通道。首次创建栈使用
+`blue`；从不含该参数的旧栈迁移时使用 `green`。旧版本继续使用原有 blue Topic/Queue，不依赖
+Subscription Filter 的传播时效，因此不会在迁移窗口丢失或混投。不要在一次部署过程中重复运行
+第二个发布命令。
+
+由于 API 和 Worker 尚未拆成独立 Service，旧 Revision 只会保留到 `BACKEND_BAKE_TIME_MINUTES`
+结束。这个值必须大于旧通道清空所需时间；发布期间应观察两个 Queue 的
+`ApproximateNumberOfMessagesVisible` 和 DLQ。若业务可能长时间积压，应先延长该时间，或者在
+旧 Revision 终止前回滚并处理积压。消息本身仍按各 Queue 的保留期保存，但旧通道停止消费后
+不会自动转移到新通道。
+
+执行发布的 IAM Principal 还必须能把模板创建的负载均衡基础设施 Role 传给 ECS，即具有针对该
+Role 且 `iam:PassedToService=ecs.amazonaws.com` 的 `iam:PassRole` 权限。
 
 ## 部署 Synthetics 巡检
 
@@ -150,7 +183,7 @@ VPC 和数据库数据不会被停机脚本删除。
 - ALB 是 internal，只接受 Lambda 安全组到 80 端口的请求。
 - ECS Task 只接受 ALB 安全组到 8080 端口的请求。
 - ECS Task Role 只能读取当前项目和环境对应的 GitHub Token SSM 参数；后端在进程内缓存五分钟。
-- ECS Task Role 只能向当前查询 Topic 发布，并从当前查询 Queue 消费；消息失败三次后由 SQS 转入保留 14 天的死信队列。
+- ECS Task Role 只能向 blue/green 查询 Topic 发布，并从对应查询 Queue 消费；每个通道中的消息失败三次后由 SQS 转入各自保留 14 天的死信队列。
 - 为便于学习和观察异步状态，每次消费会等待 5 秒，并有 50% 概率产生模拟失败；模拟失败同样遵循三次重试和 DLQ 策略。
 - 数据库安全组只接受 ECS 后端安全组到 PostgreSQL 端口的请求。
 - Cloud Map 创建私有 Route 53 名称，但当前 ECS 安全组不会自动允许其他客户端直连。
