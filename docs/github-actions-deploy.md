@@ -1,7 +1,7 @@
 # 使用 GitHub Actions 发布到 AWS
 
 仓库中的 [Deploy Workflow](../.github/workflows/deploy.yml) 使用 GitHub OIDC 获取 AWS
-短期凭证，不保存 Access Key。推送到 `main` 会发布 `dev`；`prod` 只能从 Actions 页手工选择。
+短期凭证，不保存 Access Key。推送到 `master` 会发布 `dev`；`prod` 只能从 Actions 页手工选择。
 
 工作流仍调用 `scripts/deploy.sh`，因此本地发布和 GitHub Actions 使用同一套构建、ECR 推送、
 SAM 部署及 blue/green Lane 切换逻辑。同一环境的发布会排队执行，不会并发切换 Lane。
@@ -90,7 +90,7 @@ AWS SSM SecureString `/personal-page/<environment>/github-access-token`，不要
 
 不要创建 `BACKEND_LANE` 变量；工作流依靠 `deploy.sh` 读取当前栈并自动选择另一条 Lane。
 
-在 `prod` Environment 中配置 **Required reviewers**，并限制允许部署的分支为 `main`。这样即使
+在 `prod` Environment 中配置 **Required reviewers**，并限制允许部署的分支为 `master`。这样即使
 有人手工触发生产发布，也必须经过 GitHub Environment 审批后才会取得 AWS 凭证。
 
 ## 4. 首次运行

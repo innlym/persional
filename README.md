@@ -65,7 +65,7 @@ npm --prefix front run lint
 ## 发布
 
 GitHub Actions OIDC、发布角色和 Environment 的配置步骤见
-[GitHub Actions 发布说明](docs/github-actions-deploy.md)。推送到 `main` 会自动发布 `dev`，
+[GitHub Actions 发布说明](docs/github-actions-deploy.md)。推送到 `master` 会自动发布 `dev`，
 `prod` 从 Actions 页手工触发并经过 Environment 审批。
 
 需要从本地发布时，完整前置条件和参数说明见 [infra/README.md](infra/README.md)。配置环境变量后执行：
