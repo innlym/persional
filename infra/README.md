@@ -3,7 +3,7 @@
 ## 资源边界
 
 - `ecr.yaml`：跨环境共用的后端 ECR Repository。仓库使用 `Retain` 策略，删除栈不会删除镜像。
-- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、blue/green SNS/SQS 通道、死信队列、Cloud Map、IAM、日志组和安全组。
+- `template.yaml`：每个环境独立的 Lambda、internal ALB、ECS/Fargate、blue/green SNS/SQS 通道、死信队列、IAM、日志组和安全组。
 - `synthetics.yaml`：独立的 CloudWatch Synthetics 健康巡检、制品 S3 Bucket、最小权限 IAM Role 和失败告警。
 - `samconfig.toml`：SAM 默认区域及交互式部署默认值；自动发布脚本会显式传入关键参数。
 
@@ -131,7 +131,9 @@ Subscription Filter 的传播时效，因此不会在迁移窗口丢失或混投
 不会自动转移到新通道。
 
 执行发布的 IAM Principal 还必须能把模板创建的负载均衡基础设施 Role 传给 ECS，即具有针对该
-Role 且 `iam:PassedToService=ecs.amazonaws.com` 的 `iam:PassRole` 权限。
+Role 且 `iam:PassedToService=ecs.amazonaws.com` 的 `iam:PassRole` 权限。从旧版 Cloud Map
+配置首次迁移到 Canary 时，发布脚本还会直接调用 `ecs:DescribeServices` 和 `ecs:UpdateService`，
+先在 `ROLLING` 策略下移除不兼容的 service registry；后续发布不会重复执行该迁移。
 
 ## 部署 Synthetics 巡检
 
@@ -186,8 +188,6 @@ VPC 和数据库数据不会被停机脚本删除。
 - ECS Task Role 只能向 blue/green 查询 Topic 发布，并从对应查询 Queue 消费；每个通道中的消息失败三次后由 SQS 转入各自保留 14 天的死信队列。
 - 为便于学习和观察异步状态，每次消费会等待 5 秒，并有 50% 概率产生模拟失败；模拟失败同样遵循三次重试和 DLQ 策略。
 - 数据库安全组只接受 ECS 后端安全组到 PostgreSQL 端口的请求。
-- Cloud Map 创建私有 Route 53 名称，但当前 ECS 安全组不会自动允许其他客户端直连。
-  若未来启用服务间调用，应为调用方单独增加最小范围的安全组规则。
 - ECS Task Role 只能以指定数据库用户对指定数据库资源执行 `rds-db:connect`；连接池为每个
   新连接动态生成短期 Token，不保存数据库密码。
 

@@ -149,6 +149,6 @@ go test ./...
 docker build --platform linux/amd64 -t personal-page-backend:local backend
 ```
 
-ECR、ECS/Fargate、internal ALB、blue/green SNS/SQS、死信队列和 Cloud Map 都由根目录 `infra/` 管理。AWS 部署不保存数据库
+ECR、ECS/Fargate、internal ALB、blue/green SNS/SQS 和死信队列都由根目录 `infra/` 管理。AWS 部署不保存数据库
 密码：pgx 在每次创建新连接前，使用 ECS Task Role 动态签发 RDS IAM Token。GitHub Token 则由
 后端通过 ECS Task Role 从 SSM SecureString 读取并缓存五分钟。完整发布方式见 `infra/README.md`。

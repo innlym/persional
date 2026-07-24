@@ -36,14 +36,14 @@ done
 registry_stack="${project_name}-registry"
 application_stack="${project_name}-${environment}"
 
+stack_lookup="$(aws cloudformation describe-stacks \
+  --region "$region" \
+  --stack-name "$application_stack" \
+  --query 'Stacks[0].StackStatus' \
+  --output text 2>&1)" && stack_exists=true || stack_exists=false
+
 backend_lane="${BACKEND_LANE:-}"
 if [[ -z "$backend_lane" ]]; then
-  stack_lookup="$(aws cloudformation describe-stacks \
-    --region "$region" \
-    --stack-name "$application_stack" \
-    --query 'Stacks[0].StackStatus' \
-    --output text 2>&1)" && stack_exists=true || stack_exists=false
-
   if [[ "$stack_exists" == true ]]; then
     current_backend_lane="$(aws cloudformation describe-stacks \
       --region "$region" \
@@ -68,6 +68,53 @@ case "$backend_lane" in
   blue|green) ;;
   *) echo "BACKEND_LANE must be blue or green" >&2; exit 2 ;;
 esac
+
+if [[ "$stack_exists" == true ]]; then
+  cluster_name="$(aws cloudformation describe-stacks \
+    --region "$region" \
+    --stack-name "$application_stack" \
+    --query 'Stacks[0].Outputs[?OutputKey==`ClusterName`].OutputValue' \
+    --output text)"
+  service_name="$(aws cloudformation describe-stacks \
+    --region "$region" \
+    --stack-name "$application_stack" \
+    --query 'Stacks[0].Outputs[?OutputKey==`ServiceName`].OutputValue' \
+    --output text)"
+
+  if [[ -n "$cluster_name" && "$cluster_name" != "None" && -n "$service_name" && "$service_name" != "None" ]]; then
+    service_registry_count="$(aws ecs describe-services \
+      --region "$region" \
+      --cluster "$cluster_name" \
+      --services "$service_name" \
+      --query 'length(services[0].serviceRegistries)' \
+      --output text)"
+
+    if [[ "$service_registry_count" != "0" ]]; then
+      deployment_strategy="$(aws ecs describe-services \
+        --region "$region" \
+        --cluster "$cluster_name" \
+        --services "$service_name" \
+        --query 'services[0].deploymentConfiguration.strategy' \
+        --output text)"
+      if [[ "$deployment_strategy" != "ROLLING" && "$deployment_strategy" != "None" ]]; then
+        echo "Cannot remove legacy service registries while deployment strategy is ${deployment_strategy}." >&2
+        exit 1
+      fi
+
+      echo "Removing legacy Cloud Map registration before migrating the ECS service to canary deployments..."
+      aws ecs update-service \
+        --region "$region" \
+        --cluster "$cluster_name" \
+        --service "$service_name" \
+        --service-registries '[]' \
+        >/dev/null
+      aws ecs wait services-stable \
+        --region "$region" \
+        --cluster "$cluster_name" \
+        --services "$service_name"
+    fi
+  fi
+fi
 
 echo "Backend release lane: ${backend_lane}; canary: ${canary_percent}% for ${canary_bake_time} minutes."
 

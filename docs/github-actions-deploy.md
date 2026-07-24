@@ -55,6 +55,8 @@ Logs、SNS、SQS、Service Discovery、Route 53、S3，以及模板创建/更新
 还必须允许：
 
 - 把 `${PROJECT_NAME}-${ENVIRONMENT}-*` 角色传给 ECS、ECS Tasks 和 Lambda（`iam:PassRole`）。
+- 读取和更新 ECS Service（`ecs:DescribeServices`、`ecs:UpdateService`），用于从旧版 Cloud Map
+  注册一次性迁移到原生 Canary 发布。
 - 为 ECS 和 ELB 创建 Service-linked Role（`iam:CreateServiceLinkedRole`）。
 - 读取当前 AWS 身份（`sts:GetCallerIdentity`）。
 

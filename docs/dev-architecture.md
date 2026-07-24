@@ -43,7 +43,6 @@ flowchart TB
                 RDS["RDS PostgreSQL<br/>TCP 5432"]
             end
 
-            CloudMap["AWS Cloud Map<br/>api.dev.personal-page.internal"]
         end
     end
 
@@ -67,8 +66,6 @@ flowchart TB
     NAT --> GitHub
     ECR -.->|"拉取镜像"| ECSA
     ECR -.->|"拉取镜像"| ECSB
-    ECSA -.->|"服务注册"| CloudMap
-    ECSB -.->|"服务注册"| CloudMap
     LambdaA -.->|"日志"| Logs
     ECSA -.->|"日志"| Logs
 ```
@@ -155,17 +152,6 @@ Go 后端在 pgx 每次创建新连接前生成 IAM Token。连接使用 RDS 原
 
 本地开发仍使用 `DATABASE_URL`，不依赖 AWS IAM。
 
-## Cloud Map 的角色
-
-ECS Service 注册为：
-
-```text
-api.dev.personal-page.internal
-```
-
-当前主请求链路固定为 `Lambda → internal ALB → ECS`。Cloud Map 不位于该链路中，它为未来的
-VPC 内服务间发现预留。新增调用方时，还需要显式配置对应的 Security Group 入站规则。
-
 ## 资源归属
 
 | 资源 | 创建方式 | 生命周期 |
@@ -177,7 +163,6 @@ VPC 内服务间发现预留。新增调用方时，还需要显式配置对应�
 | internal ALB、Target Group | `infra/template.yaml` | dev 应用栈 |
 | ECS Cluster、Task Definition、Service | `infra/template.yaml` | dev 应用栈 |
 | blue/green SNS Topic、SQS Queue 和 DLQ | `infra/template.yaml` | dev 应用栈 |
-| Cloud Map Namespace、Service | `infra/template.yaml` | dev 应用栈 |
 | 应用 IAM Role、Security Group | `infra/template.yaml` | dev 应用栈 |
 | ECS Log Group | `infra/template.yaml` | 正常删栈时保留；首次建栈回滚时删除 |
 

@@ -339,27 +339,6 @@ Resources:
               - TargetGroupArn: !Ref BackendAlternateTargetGroup
                 Weight: 0
 
-  ServiceDiscoveryNamespace:
-    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
-    Properties:
-      Name: !Sub ${Environment}.${ProjectName}.internal
-      Description: !Sub Private service namespace for ${ProjectName} ${Environment}
-      Vpc: !Ref VpcId
-
-  BackendDiscoveryService:
-    Type: AWS::ServiceDiscovery::Service
-    Properties:
-      Name: api
-      Description: Go backend service
-      NamespaceId: !Ref ServiceDiscoveryNamespace
-      DnsConfig:
-        RoutingPolicy: MULTIVALUE
-        DnsRecords:
-          - Type: A
-            TTL: 10
-      HealthCheckCustomConfig:
-        FailureThreshold: 1
-
   BackendCluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -612,9 +591,6 @@ Resources:
           SecurityGroups:
             - !Ref BackendSecurityGroup
           Subnets: !Ref PrivateSubnetIds
-      ServiceRegistries:
-        - RegistryArn: !GetAtt BackendDiscoveryService.Arn
-
 Outputs:
   FrontUrl:
     Description: Public Lambda Function URL for the frontend
@@ -622,9 +598,6 @@ Outputs:
   InternalBackendUrl:
     Description: Backend URL reachable from the frontend Lambda
     Value: !Sub http://${InternalLoadBalancer.DNSName}
-  BackendDiscoveryName:
-    Description: Cloud Map name reachable by authorized clients in the VPC
-    Value: !Sub api.${Environment}.${ProjectName}.internal
   ClusterName:
     Value: !Ref BackendCluster
   ServiceName:
